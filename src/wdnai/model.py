@@ -458,34 +458,49 @@ def _qwen3_5_vl_9b_spec(**overrides) -> ModelSpec:
 
     File layout::
 
-        Qwen3.5-9B-llm_seg0.1828.rknn + .weight   (stage 0, card 0)
-        Qwen3.5-9B-llm_seg1.1828.rknn + .weight   (stage 1, card 1)
+        Qwen3.5-9B-llm_seg0.1828.rknn + .weight   (stage 0, card 0, 32k ctx)
+        Qwen3.5-9B-llm_seg1.1828.rknn + .weight   (stage 1, card 1, 32k ctx)
         Qwen3.5-9B-vision.1828.rknn    + .weight  (vision, card 0)
         Qwen3.5-9B-llm.embed.bin                  fp16 (vocab × 4096)
         Qwen3.5-9B-llm.tokenizer.gguf             Qwen3.5 BPE
 
-    Sampling follows the 9B example (``temperature=1.0``): this export
-    is used for free-form chat, not schema-constrained bbox output.
+    The vision pair is the **pruned 1024×1024** export
+    (``input_shape=[4096, 1536]``, ``pruned=1``, 1024 image tokens) and
+    the LLM segments are the **32k-context** export. That combination is
+    the largest one measured to fit a 5120 MB RK1828: stage 0 peaks at
+    ~4796 MB (93.7%) and stage 1 at ~3072 MB. Exports with 48k/106k
+    context or a non-pruned 1024 vision share the same 207 MB/core
+    vision internal memory but need more LLM context memory, and fail
+    ``init_stage_session`` on a 5 GB card. Changing either export means
+    re-measuring both card footprints.
+
+    Sampling uses the vendor defaults from the 9B demo
+    (``temperature=0.8``, ``top_p=0.9``, ``repeat_penalty=1.5``); the
+    vendor pipeline hardcodes most of these, so the ``options`` values
+    are advisory except for ``max_new_tokens`` / ``enable_thinking``.
 
     ``max_new_tokens`` was ``max_context_len // 8`` per the model owner's
-    recommendation (106496 // 8 = 13312). **It is now 1024**, because that
-    number is a runaway generator, not a "long answer" allowance:
+    recommendation (that used to be ``106496 // 8 = 13312`` on the old
+    106k export). **It is now 1024**, because that number is a runaway
+    generator, not a "long answer" allowance:
 
     * the decode is ``top_k=1`` — greedy — and the vendor pipeline hardcodes
       the sampling params (see ``backends/_qwen35_vl_9b_vendor.py``), so
       when the model degenerates into repeating itself it never emits
       ``special_eos_id`` and the loop only stops at ``max_new_tokens``;
     * measured on this board: the 9B decodes at ~30 token/s, so 13312
-      tokens is **~7 minutes** of NPU time — far past the worker's 60 s
-      inference budget;
+      tokens is **~7 minutes** of NPU time — far past any sane worker
+      budget (this model declares 120 s);
     * a worker that blows its budget does **not** interrupt the inference
       (the thread is a daemon, it is only abandoned), so the NPU stays
       occupied and every later request queues behind the runaway and dies
       with the same timeout. One degenerate generation used to wedge the
       whole card for good.
 
-    1024 tokens is ~34 s at the measured rate — still a generous answer,
-    and comfortably inside the 60 s budget. Callers that know better pass
+    1024 tokens is ~34 s at the measured rate — still a generous answer.
+    The worker budget for this model is declared by the manifest
+    (``infer_timeout_s=120``, see ``qwen3.5-vl-9b.json``), which also
+    covers the 2048-token text-chat path. Callers that know better pass
     their own value per request (the text chat uses 2048, the USB-HID
     agent 512); this is only the **fallback** for callers that do not.
     """
@@ -495,8 +510,8 @@ def _qwen3_5_vl_9b_spec(**overrides) -> ModelSpec:
         variant="qwen3.5",
         vocab_size=248320,
         special_eos_id=248046,
-        max_context_len=106496,
-        image_size=384,
+        max_context_len=32768,
+        image_size=1024,
         use_prune=True,
         target="rk1828",
         stage_count=2,
