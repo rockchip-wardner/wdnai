@@ -1497,7 +1497,9 @@ class _LLMSession:
             # ``std::bad_alloc`` as soon as the prompt is non-trivial.
             # Prefer the session-configured ``max_new_tokens`` from the
             # init args (rknn3lite semantics: code_predictor=15,
-            # talker=8192 — see examples/Qwen3_TTS/cpp/talker.cc:266).
+            # talker=2048 — see examples/Qwen3_TTS/cpp/talker.h:25 and
+            # talker.h:27; talker.cc:266 is the *code_predictor* call
+            # site and carries ``CODEC_MAX_NEW_TOKENS``, not 8192).
             sess_max = 0
             if self._params and isinstance(self._params[0], dict):
                 sess_max = int(self._params[0].get("max_new_tokens", 0) or 0)

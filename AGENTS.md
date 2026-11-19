@@ -803,6 +803,35 @@ async with LLMSession(model=model, npu=0) as sess:    # 多卡场景选第 1 张
     wav_bytes = result.attachment[0].data   # 24 kHz mono 32-bit IEEE float (format tag 3)
 ```
 
+> ⚠️ **采样参数的 `top_p` 不能是 1.0**（RKNN3 runtime 1.2.0 的坑）。
+>
+> 上游 C++ demo 的 `TALKER_SAMPLE_PARAMS` / `CODE_PREDICTOR_SAMPLE_PARAMS`
+> 用的是 `top_k=50, top_p=1.0`（`top_p=1.0` = 不做 nucleus 截断）。照抄到
+> 本 SDK 就会让 **talker 和 code_predictor 两个 LLM session 全部在第一
+> 步就 `RKLLM_RUN_ERROR`（state=5）** —— 表现为 TTS 侧
+> `last_state=5`、卡片只显示「功能未启用 / 推理失败」，且**不产生任何
+> C 库错误日志**（runtime 静默失败）。
+>
+> 触发条件是 **top_k > 1 且 top_p == 1.0** 的组合：
+>
+> | 采样参数 | 结果 |
+> |---|---|
+> | `top_k=50, top_p=1.0` | ❌ 0 token，末态 5 |
+> | `top_k=2,  top_p=1.0` | ❌ 同上 |
+> | `top_k=1,  top_p=1.0` | ✅ 正常（greedy 分支不进 nucleus 过滤） |
+> | `top_k=50, top_p=0.999` | ✅ 正常 |
+> | `top_k=50, top_p=0.95` | ✅ 正常 |
+>
+> ⇒ `TALKER_SAMPLING` / `CODE_PREDICTOR_SAMPLING` 的 `top_p` 固定为
+> `TTS_SAMPLING_TOP_P = 0.999`（与 1.0 采样行为几乎等价）。**改采样参数
+> 时别把它改回 1.0。**
+>
+> 排查手法（下次再遇到「LLM session 一上来就 ERROR」）：C 库有
+> `RKNN_LOG_LEVEL` 环境变量（0–5），设成 4/5 能打开 `rknn3` 的详细日志
+> —— 但注意它**不会**打印采样器的失败原因，只能看到
+> `Process rknn3_session_output_callback` → `result_callback(state=5)`
+> 这段时序，真正的原因要靠「参数矩阵对照实验」定位。
+
 ### 工具调用 / 结构化输出
 
 ```python

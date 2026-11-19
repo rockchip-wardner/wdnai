@@ -85,9 +85,21 @@ LOG = logging.getLogger("wdnai.backends.tts")
 
 # --------------------------------------------------------------------------- #
 # Constants copied from rknn3_model_zoo/examples/Qwen3_TTS/cpp/talker.h
+#
+# 上游把「会话上下文长度」和「每帧产出的 token 数」拆成两个常量：
+#   CODEC_MAX_CONTEXT_LEN  = 32  ← code_predictor 的 session max_context_len
+#   CODEC_MAX_NEW_TOKENS   = 15  ← 每一帧 code_predictor 产出的 codec token 数
+# 之前这里只留了一个 15，两个语义混用：session 上下文被当成 15（模型自己
+# 报的是 32，runtime 会覆盖回来，所以一直没人发现），而「期望 token 数」
+# 恰好也是 15，掩盖了混用。
 # --------------------------------------------------------------------------- #
-CODEC_MAX_CONTEXT_LEN = 15
-QWEN3_TTS_MAX_CONTEXT_LEN = 8192
+CODEC_MAX_CONTEXT_LEN = 32
+CODEC_MAX_NEW_TOKENS = 15
+# talker 的会话上下文：上游 talker.h:27 是 2048（不是 8192）。
+# 模型自身的 LLM_CONFIG 也报 max_ctx_len=2048，runtime 会用它覆盖
+# max_context_len —— 但 **max_new_tokens 不在覆盖范围内**，仍取这里
+# 的值，所以这里必须是 2048（否则会出现 max_new_tokens > max_context_len）。
+QWEN3_TTS_MAX_CONTEXT_LEN = 2048
 QWEN3_TTS_EMBED_DIM = 2048
 TEXT_PROJECTION_CORE_MASK = 0x01
 # 音色提取器（ECAPA-TDNN speaker encoder）的 NPU 上下文模式：
@@ -192,9 +204,33 @@ SPK_IS_DIALECT = {
 
 # Sampling parameters mirror the C++ demo's constants
 # ``TALKER_SAMPLE_PARAMS`` / ``CODE_PREDICTOR_SAMPLE_PARAMS``.
+#
+# ⚠️ ``top_p`` 必须是 **严格小于 1.0** 的值，不能照抄上游的 ``1.0``。
+#
+# 上游 C++ demo 用 ``top_p = 1.0``（= 不做 nucleus 截断）。但 RKNN3
+# runtime **1.2.0** 的采样器在「top_k > 1 且 top_p == 1.0」这个组合下
+# 直接失败：nucleus 过滤的阈值恰好等于概率总和，浮点累加到不了阈值，
+# 采样器的搜索下标越界 → LLM session 立刻回调
+# ``RKLLM_RUN_ERROR``（state=5）。
+#
+# 实测（本板 runtime 1.2.0，code_predictor 单跑）：
+#   top_k=50, top_p=1.0    → 0 个 token，末态 5（ERROR）
+#   top_k=2,  top_p=1.0    → 同上
+#   top_k=1,  top_p=1.0    → 正常（走 greedy 分支，不进 nucleus 过滤）
+#   top_k=50, top_p=0.999  → 正常
+#   top_k=50, top_p=0.95   → 正常
+#
+# ⇒ ASR 用的是 top_k=1 / top_p=0.9，一直没事；TTS 的 talker 与
+# code_predictor 照抄上游的 top_k=50 / top_p=1.0，**两个 session 全炸**
+# —— 这就是 TTS 侧 ``last_state=5`` 的根因。
+#
+# 0.999 与 1.0 在采样行为上几乎等价（nucleus 实际不截断），是这里
+# 最贴近上游意图的安全取值。
+TTS_SAMPLING_TOP_P = 0.999
+
 TALKER_SAMPLING = {
     "top_k": 50,
-    "top_p": 1.0,
+    "top_p": TTS_SAMPLING_TOP_P,
     "temperature": 0.9,
     "repeat_penalty": 1.05,
     "frequency_penalty": 0.0,
@@ -202,7 +238,7 @@ TALKER_SAMPLING = {
 }
 CODE_PREDICTOR_SAMPLING = {
     "top_k": 50,
-    "top_p": 1.0,
+    "top_p": TTS_SAMPLING_TOP_P,
     "temperature": 0.9,
     "repeat_penalty": 1.0,
     "frequency_penalty": 0.0,
@@ -1045,7 +1081,7 @@ class Qwen3TTSDriver:
             "max_context_len": CODEC_MAX_CONTEXT_LEN,
             "vocab_size": CODEC_VOCAB_SIZE,
             "special_eos_id": CODEC_EOS_TOKEN_ID,
-            "max_new_tokens": CODEC_MAX_CONTEXT_LEN,
+            "max_new_tokens": CODEC_MAX_NEW_TOKENS,
             "keep_history": 0,
             # logits tensor is named ``"logits"`` not ``"output"``;
             # see talker.cc:1192.
@@ -1074,13 +1110,13 @@ class Qwen3TTSDriver:
 
         with self.lock:
             ids = list(self.code_predictor_out_ids)
-        if len(ids) != CODEC_MAX_CONTEXT_LEN:
+        if len(ids) != CODEC_MAX_NEW_TOKENS:
             print(
                 f"[code_predictor] WARNING produced {len(ids)} tokens, "
-                f"expected {CODEC_MAX_CONTEXT_LEN}"
+                f"expected {CODEC_MAX_NEW_TOKENS}"
             )
-            if len(ids) < CODEC_MAX_CONTEXT_LEN:
-                ids += [0] * (CODEC_MAX_CONTEXT_LEN - len(ids))
+            if len(ids) < CODEC_MAX_NEW_TOKENS:
+                ids += [0] * (CODEC_MAX_NEW_TOKENS - len(ids))
         return ids
 
     # ------------------------------------------------------------------ #
