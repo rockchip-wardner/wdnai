@@ -1145,63 +1145,88 @@ def _verify_hy_mt_1_5_files() -> None:
 # not ``llm_`` — the upstream export names it that way and the reference
 # implementation scans the directory by that prefix.
 # --------------------------------------------------------------------------- #
-_INTERN_DECISION_4B_REQUIRED = (
-    "Intern-Decision-4B-llm.rknn",
-    "Intern-Decision-4B-llm.weight",
-    "Intern-Decision-4B-llm.embed.bin",
-    "Intern-Decision-4B-llm.tokenizer.gguf",
-    "Intern-Decision-4B-vision.rknn",
-    "Intern-Decision-4B-vision.weight",
+#: Intern-Decision 家族（0.8B / 4B）的规格表 —— key 是规格名。
+#:
+#: 两个型号**同 tokenizer**（vocab 248320、控制 token id 完全一致）、同
+#: prompt 协议、同视觉预处理 ⇒ 差异只有文件名前缀 / 目录名 / 模型名。
+#: embedding 宽度（1024 vs 2560）决定概率校准温度，但那是**运行时**从
+#: RKNN 的 LLM_CONFIG 读出来再查表的，规格表里不写。
+_INTERN_DECISION_MODELS: Dict[str, Dict[str, str]] = {
+    "0.8B": {
+        "file_prefix": "Intern-Decision-0.8B",
+        "dir_name": "Intern_Decision-0.8B",
+        "dir_env": "WDNAI_INTERN_DECISION_0_8B_DIR",
+        "model_name": "Intern-Decision-0.8B",
+    },
+    "4B": {
+        "file_prefix": "Intern-Decision-4B",
+        "dir_name": "Intern_Decision-4B",
+        "dir_env": "WDNAI_INTERN_DECISION_4B_DIR",
+        "model_name": "Intern-Decision-4B",
+    },
+}
+
+#: 一个 Intern-Decision 型号必须齐的六个文件（拼在 ``file_prefix`` 后面）。
+_INTERN_DECISION_REQUIRED_SUFFIXES = (
+    "-llm.rknn",
+    "-llm.weight",
+    "-llm.embed.bin",
+    "-llm.tokenizer.gguf",
+    "-vision.rknn",
+    "-vision.weight",
 )
 
 
-def _intern_decision_4b_dir() -> Path:
-    """Resolve the Intern-Decision-4B model directory.
+def _intern_decision_dir(model: Dict[str, str]) -> Path:
+    """Resolve one Intern-Decision model's directory.
 
-    Override via the ``WDNAI_INTERN_DECISION_4B_DIR`` env var (full path);
-    fallback ``$WDNAI_MODELS_DIR/Intern_Decision-4B`` (which itself
-    defaults to ``/userdata/models/Intern_Decision-4B`` when
-    ``WDNAI_MODELS_DIR`` is unset). Mirrors ``_hy_mt_1_5_dir`` so every
-    model dir honors the same ``WDNAI_MODELS_DIR`` root.
+    Override via that model's own env var (full path); fallback
+    ``$WDNAI_MODELS_DIR/<dir_name>`` (which itself defaults to
+    ``/userdata/models`` when ``WDNAI_MODELS_DIR`` is unset). Mirrors
+    ``_hy_mt_1_5_dir`` so every model dir honors the same root.
     """
-    override = _os.environ.get("WDNAI_INTERN_DECISION_4B_DIR")
-    return Path(override) if override else _models_root() / "Intern_Decision-4B"
+    override = _os.environ.get(model["dir_env"])
+    return Path(override) if override else _models_root() / model["dir_name"]
 
 
-def _default_intern_decision_4b_paths() -> dict:
-    """Return absolute paths to the Intern-Decision-4B files."""
-    d = _intern_decision_4b_dir()
+def _default_intern_decision_paths(model: Dict[str, str]) -> dict:
+    """Return absolute paths to one Intern-Decision model's files."""
+    d = _intern_decision_dir(model)
+    p = model["file_prefix"]
     return {
-        "rknn_llm_path": str(d / "Intern-Decision-4B-llm.rknn"),
-        "weight_llm_path": str(d / "Intern-Decision-4B-llm.weight"),
-        "rknn_vision_path": str(d / "Intern-Decision-4B-vision.rknn"),
-        "weight_vision_path": str(d / "Intern-Decision-4B-vision.weight"),
-        "tokenizer_path": str(d / "Intern-Decision-4B-llm.tokenizer.gguf"),
-        "embed_path": str(d / "Intern-Decision-4B-llm.embed.bin"),
+        "rknn_llm_path": str(d / f"{p}-llm.rknn"),
+        "weight_llm_path": str(d / f"{p}-llm.weight"),
+        "rknn_vision_path": str(d / f"{p}-vision.rknn"),
+        "weight_vision_path": str(d / f"{p}-vision.weight"),
+        "tokenizer_path": str(d / f"{p}-llm.tokenizer.gguf"),
+        "embed_path": str(d / f"{p}-llm.embed.bin"),
     }
 
 
-def _verify_intern_decision_4b_files() -> None:
+def _verify_intern_decision_files(model: Dict[str, str]) -> None:
     """Raise :class:`FileNotFoundError` listing any missing files.
 
-    Required files (must be present): see ``_INTERN_DECISION_4B_REQUIRED``.
+    Required files: the ``file_prefix`` plus each of
+    :data:`_INTERN_DECISION_REQUIRED_SUFFIXES`.
     """
     try:
-        d = _intern_decision_4b_dir()
+        d = _intern_decision_dir(model)
     except OSError as e:
         raise FileNotFoundError(
-            f"Intern-Decision-4B directory resolution failed: {e}"
+            f"{model['model_name']} directory resolution failed: {e}"
         )
-    missing = [f for f in _INTERN_DECISION_4B_REQUIRED if not (d / f).is_file()]
+    prefix = model["file_prefix"]
+    required = [f"{prefix}{s}" for s in _INTERN_DECISION_REQUIRED_SUFFIXES]
+    missing = [f for f in required if not (d / f).is_file()]
     if missing:
         raise FileNotFoundError(
-            f"Intern-Decision-4B files missing under {d}: {missing}. "
-            f"Place the files there or set WDNAI_INTERN_DECISION_4B_DIR to point at a custom path."
+            f"{model['model_name']} files missing under {d}: {missing}. "
+            f"Place the files there or set {model['dir_env']} to point at a custom path."
         )
 
 
-def _intern_decision_4b_spec(**overrides) -> ModelSpec:
-    """Intern-Decision-4B: structured decision model (分类 / 是非 / 评分).
+def _intern_decision_spec(model: Dict[str, str], **overrides) -> ModelSpec:
+    """Intern-Decision: structured decision model (分类 / 是非 / 评分).
 
     Not a chat model: it does **not** generate text. For each decision
     field it emits the logits of the 62 candidate symbols
@@ -1209,8 +1234,8 @@ def _intern_decision_4b_spec(**overrides) -> ModelSpec:
     probabilities (softmax + checkpoint temperature calibration).
 
     ``vocab_size=248320`` / ``special_eos_id=248046`` come from the
-    shipped GGUF tokenizer. ``max_context_len=4096`` is the value baked
-    into the export (``max_position_embeddings=4096``,
+    shipped GGUF tokenizer —— **0.8B 与 4B 完全相同**。``max_context_len=4096``
+    is the value baked into the export (``max_position_embeddings=4096``,
     ``kvcache_buffer_len=4096``) — the upstream checkpoint's training
     limit is much larger but the export did not keep it. The runtime
     overrides it with the model's own ``max_ctx_len`` anyway.
@@ -1226,7 +1251,7 @@ def _intern_decision_4b_spec(**overrides) -> ModelSpec:
     :data:`wdnai.decision.CHECKPOINT_TEMPERATURES`.
     """
     base = dict(
-        name="Intern-Decision-4B",
+        name=model["model_name"],
         kind="decision",
         variant="intern-decision",
         vocab_size=248320,
@@ -1868,9 +1893,31 @@ class SystemLanguageModel:
         :mod:`wdnai.decision`), so the C-side ChatML wrapper must not
         be applied.
         """
-        _verify_intern_decision_4b_files()
-        return _intern_decision_4b_spec().with_paths(
-            **_default_intern_decision_4b_paths()
+        model = _INTERN_DECISION_MODELS["4B"]
+        _verify_intern_decision_files(model)
+        return _intern_decision_spec(model).with_paths(
+            **_default_intern_decision_paths(model)
+        )
+
+    @classmethod
+    def intern_decision_0_8b(cls) -> ModelSpec:
+        """Return a :class:`ModelSpec` pre-bound to the Intern-Decision-0.8B files.
+
+        **与 4B 完全同规格**（同一个 qwen35 tokenizer、同样的控制 token
+        id、同样的 prompt 协议与视觉预处理）—— 差别只有参数量：embedding
+        宽度 1024（4B 是 2560），因此概率校准温度也不同。温度是**运行时**
+        从 RKNN 的 LLM_CONFIG 读 ``embedding_dim`` 再查
+        :data:`wdnai.decision.CHECKPOINT_TEMPERATURES` 得到的，不写死。
+
+        Files are expected at ``$WDNAI_MODELS_DIR/Intern_Decision-0.8B/``
+        (default ``/userdata/models/Intern_Decision-0.8B/`` when
+        ``WDNAI_MODELS_DIR`` is unset; pin a custom path with
+        ``WDNAI_INTERN_DECISION_0_8B_DIR``).
+        """
+        model = _INTERN_DECISION_MODELS["0.8B"]
+        _verify_intern_decision_files(model)
+        return _intern_decision_spec(model).with_paths(
+            **_default_intern_decision_paths(model)
         )
 
     # ---- Depth estimation -----------------------------------------------
