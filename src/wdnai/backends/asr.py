@@ -70,6 +70,10 @@ POSTFIX_N_TOKENS = 6                   # fixed by the LLM export
 AUDIO_START_TOKEN = 151669
 AUDIO_END_TOKEN = 151670
 LANGUAGE_SEP_TOKEN = 151704            # token after which the ASR body starts
+#: How ``151704`` renders when it is decoded.  The token is in the GGUF
+#: control-token list but **not** in HF's "special tokens" whitelist, so
+#: it survives ``skip_special_tokens=True`` as this literal.
+LANGUAGE_SEP_TEXT = "[PAD151704]"
 
 MAX_NEW_TOKENS_DEFAULT = 1024 * 6
 
@@ -860,7 +864,7 @@ class ASRBackend:
         # "special tokens" whitelist, so it leaks out as ``[PAD151704]``
         # glued to the language header. Swap for ``\n`` so callers see
         # a clean split.
-        text = self.sink.text.replace("[PAD151704]", "\n", 1)
+        text = self.sink.text.replace(LANGUAGE_SEP_TEXT, "\n", 1)
         if self.sink.first_token_time is not None:
             self.sink.perf.update({
                 "n_decode_tokens": n_decode,
@@ -1072,10 +1076,16 @@ class ASRBackend:
             stable_count = 0
 
         new_stable = round_tokens[:stable_count]
-        state.committed_token_ids = state.committed_token_ids + new_stable
         new_unfixed = round_tokens[stable_count:]
 
-        _, committed, unfixed = state.decoder.add(new_stable, new_unfixed)
+        _, committed, unfixed, stable_commit = state.decoder.add(
+            new_stable, new_unfixed)
+        # ⚠️ 顺序：**先** decode 再更新 committed token 流 ——
+        # decoder 要看**整轮**的 token 才知道稳定区是不是「只有语种头」
+        # （分隔符落进回退区时，稳定区整个都是语种头，不能提交 ——
+        #  提交了模型就会从 "language Chinese" 之后接着写，
+        #  最终文本会把语种头粘在正文前面）。
+        state.committed_token_ids = state.committed_token_ids + stable_commit
         if on_asr_commit is not None:
             on_asr_commit(committed, unfixed, state.decoder.language)
 
@@ -1274,6 +1284,22 @@ def _language_of(head: str) -> str:
     return head
 
 
+def _separator_pos(tokens: List[int]) -> int:
+    """Index of the ``151704`` separator token, or ``-1`` when absent.
+
+    Why a **token** lookup and not a text search: the separator's
+    position inside a round's token stream is a hard fact — it says
+    exactly where the language header ends and the transcript body
+    begins.  Telling the two apart from the *text* ("does this look
+    like a language header?") is what the caller's fallback does, and
+    it eats real content ("language models are …").
+    """
+    for i, tok in enumerate(tokens):
+        if int(tok) == LANGUAGE_SEP_TOKEN:
+            return i
+    return -1
+
+
 def _round_payload(
     *,
     round: int,
@@ -1314,23 +1340,45 @@ def _final_payload(*, language: str, text: str) -> str:
 # Online-mode text accumulator — mirrors ``decode_asr_text`` /
 # ``round_idx`` bookkeeping in cpp/online_main.cc. Splits each round
 # into a "stable" prefix (confirmed by the rollback policy) and a
-# "unfixed" tail (still subject to revision next round), and stitches
-# the language header once the 151704 separator lands.
+# "unfixed" tail (still subject to revision next round), and keeps the
+# language header out of the transcript.
 #
-# Important: because the LLM session_run input keeps the same
-# ChatML prefix every round, the LLM re-emits ``language
-# <lang>[PAD151704]`` from every round. ``add`` strips that prefix
-# from whichever side carries it. The final ``language`` field is
-# recovered in ``final_text`` from the full committed-token stream
-# (more accurate than tracking per-round — early rounds' guess is
-# often wrong because the audio context is too short).
+# The language header
+# ------------------
+# The model opens every session with ``language <lang>`` followed by
+# the ``151704`` separator; the transcript body follows it.  The
+# rollback window cuts the round's tokens into a *stable* prefix and a
+# *speculative* tail, and the separator can land on either side of
+# that cut:
+#
+# * **separator in the stable side** — the stable side reads
+#   ``language <lang>[PAD151704]<body>``; the body is committed, the
+#   header is not.
+# * **separator in the speculative side** — *every* token of the
+#   stable side belongs to the header, so the stable side is **not**
+#   body text.  It must not be committed — neither as text nor as
+#   tokens: a bare ``language Chinese`` in the committed token stream
+#   would make the model continue *after* the header instead of after
+#   the separator, and the final transcript would glue the head onto
+#   the body.
+#
+# The old code only stripped the header from the side that carried the
+# separator, so the second case committed the header as body text —
+# that is where ``language Chinese`` used to leak into the transcript
+# (it showed up when a session started on silence, because the model
+# then emits a very short round and the separator falls into the
+# rollback window).
+#
+# The final ``language`` field is recovered in ``final_text`` from the
+# full committed-token stream (more accurate than tracking per-round —
+# early rounds' guess is often wrong because the audio context is too
+# short).
 # --------------------------------------------------------------------------- #
 class _OnlineDecoder:
     def __init__(self, tokenizer):
         self.tk = tokenizer
         self.committed = ""
         self.unfixed = ""
-        self.text_started = False  # has the 151704 separator been seen yet?
         #: Detected language ("English", "Chinese", …). Filled in when the
         #: ``151704`` separator first lands — the model emits
         #: ``language <lang>[PAD151704]`` before the transcript body.
@@ -1343,57 +1391,68 @@ class _OnlineDecoder:
     ):
         """Fold a round's tokens in.
 
-        Returns ``(delta, committed, unfixed)`` for streaming loggers:
-        ``delta`` is the text newly committed in this round,
-        ``committed`` is the total committed text so far, ``unfixed``
-        is the tail still subject to revision.
-        """
-        stable_text = self._decode(new_stable_tokens)
-        unfixed_text = self._decode(new_unfixed_tokens)
+        Returns ``(delta, committed, unfixed, stable_commit)``:
 
-        if not self.text_started:
-            # First time the 151704 separator lands: extract the
-            # language header from whichever side carries it, drop the
-            # other half, and remember to strip the prefix from later
-            # rounds.
-            sep = "[PAD151704]"
-            for src, is_stable in ((stable_text, True), (unfixed_text, False)):
-                idx = src.find(sep)
-                if idx < 0:
-                    continue
-                tail = src[idx + len(sep):]
-                if is_stable:
-                    stable_text = tail
-                    unfixed_text = ""
-                else:
-                    stable_text = ""
-                    unfixed_text = tail
-                self.language = _language_of(src[:idx])
-                self.text_started = True
-                break
+        * ``delta`` — the text newly committed in this round,
+        * ``committed`` — the total committed text so far,
+        * ``unfixed`` — the tail still subject to revision,
+        * ``stable_commit`` — the part of ``new_stable_tokens`` that may
+          be appended to the session's committed **token** stream.  It
+          is **empty** when the round carried nothing but the language
+          header (see the class docstring) — that header must not enter
+          the token stream, or the model would continue after it
+          instead of after the separator.
+        """
+        stable_tokens = list(new_stable_tokens)
+        unfixed_tokens = list(new_unfixed_tokens)
+        round_tokens = stable_tokens + unfixed_tokens
+
+        stable_text = self._decode(stable_tokens)
+        unfixed_text = self._decode(unfixed_tokens)
+
+        sep_pos = _separator_pos(round_tokens)
+        if sep_pos < 0:
+            # No header in this round: the model continued the body (the
+            # committed segment already carries the header), so the whole
+            # stable side is body text.
+            stable_commit = stable_tokens
+        elif sep_pos < len(stable_tokens):
+            # The separator is in the **stable** side: that side reads
+            # "language <lang>[PAD151704]<body>" → commit the body only.
+            head, _sep, body = stable_text.partition(LANGUAGE_SEP_TEXT)
+            stable_text = body
+            self._note_language(head)
+            stable_commit = stable_tokens
         else:
-            # The LLM re-emits the ``language <lang>[PAD151704]`` prefix
-            # every round. Strip it from whichever side has it so the
-            # committed accumulator only sees the actual content.
-            sep = "[PAD151704]"
-            for attr in ("stable", "unfixed"):
-                t = stable_text if attr == "stable" else unfixed_text
-                idx = t.find(sep)
-                if idx < 0:
-                    continue
-                body = t[idx + len(sep):]
-                if attr == "stable":
-                    stable_text = body
-                else:
-                    unfixed_text = body
-                # Later rounds see more audio, so their language guess is
-                # better than the first one — keep the newest.
-                self.language = _language_of(t[:idx])
+            # The separator fell into the **speculative** side → every
+            # token of the stable side is part of the language header,
+            # so the stable side is *not* body text.  Drop it from the
+            # text *and* from the committed token stream.
+            head = stable_text
+            idx = unfixed_text.find(LANGUAGE_SEP_TEXT)
+            if idx >= 0:
+                head += unfixed_text[:idx]
+                unfixed_text = unfixed_text[idx + len(LANGUAGE_SEP_TEXT):]
+            self._note_language(head)
+            stable_text = ""
+            stable_commit = []
 
         delta = stable_text
         self.committed += delta
         self.unfixed = unfixed_text
-        return delta, self.committed, self.unfixed
+        return delta, self.committed, self.unfixed, stable_commit
+
+    def _note_language(self, head: str) -> None:
+        """Remember the language the header announced.
+
+        Later rounds see more audio, so their guess is better than the
+        first one — the newest header wins.  An **empty** header never
+        overwrites a language we already know: the header can be cut in
+        half by the rollback window, and the half we get may be empty.
+        """
+        lang = _language_of(head)
+        if lang:
+            self.language = lang
 
     def final_text(self, committed_token_ids: List[int], tokenizer) -> str:
         """Decode the full committed-token stream and split on 151704.
@@ -1401,6 +1460,12 @@ class _OnlineDecoder:
         Returned as ``"language <lang>\\n<text>"`` (matches the
         offline ``ASRBackend.run_audio`` shape so ``examples/audio_to_text.py``
         doesn't need separate handling).
+
+        The committed-token stream carries the separator whenever it
+        carries the header at all — :meth:`add` refuses to commit a
+        header that the rollback window cut in half.  So the split
+        below always finds it, and the head can never be glued onto the
+        body.
         """
         if not committed_token_ids:
             return ""
@@ -1408,12 +1473,11 @@ class _OnlineDecoder:
         # in the C demo (llama.cpp ``TokenToPiece``), so they must not leak
         # into the transcript here either.
         full = tokenizer.decode(committed_token_ids, skip_special_tokens=True)
-        sep = "[PAD151704]"
-        idx = full.find(sep)
+        idx = full.find(LANGUAGE_SEP_TEXT)
         if idx < 0:
             return full
         head = full[:idx].strip()
-        body = full[idx + len(sep):]
+        body = full[idx + len(LANGUAGE_SEP_TEXT):]
         if head.lower().startswith("language "):
             head = head[len("language "):].strip()
         return f"language {head}\n{body}".rstrip("\n")

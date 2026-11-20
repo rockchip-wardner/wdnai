@@ -494,7 +494,232 @@ def test_run_audio_without_stream_id_keeps_the_offline_path():
 
 
 # --------------------------------------------------------------------------- #
-# 6) Real hardware — incremental N blocks == file N blocks
+# 6) The language header must never become body text
+# --------------------------------------------------------------------------- #
+#
+# The model opens every session with ``language <lang>`` + the ``151704``
+# separator; the transcript body follows it.  The rollback window cuts a
+# round's tokens into a *stable* prefix and a *speculative* tail, and the
+# separator can land on either side of that cut.  When it lands on the
+# speculative side, **the whole stable side is the header** — and the old
+# code committed it as body text, so ``language Chinese`` showed up inside
+# the transcript.
+#
+# It bites when a session starts on silence: the model then emits a very
+# short round, the separator falls into the rollback window, and the header
+# is all the window confirmed.
+
+_T_SEP = 151704          # the language separator (same id as the SDK)
+_T_LANGUAGE = 11528     # "language"
+_T_CHINESE = 8453       # " Chinese"
+_T_HAO = 101243         # "很好"
+_T_JU = 1773            # "。"
+
+_REAL_TOKENIZER = os.path.join(
+    os.environ.get("WDNAI_MODELS_DIR", "/userdata/models"),
+    "Qwen3-ASR", "llm.tokenizer.gguf",
+)
+
+
+class _HeaderTokenizer:
+    """Fake tokenizer that mimics how the real GGUF one renders.
+
+    ``151704`` is in the GGUF control-token list but **not** in HF's
+    special-token whitelist, so it survives ``skip_special_tokens=True``
+    as the literal ``[PAD151704]`` — the real tokenizer does exactly
+    that (see ``test_the_real_tokenizer_keeps_the_separator_as_text``).
+    """
+
+    VOCAB = {
+        _T_LANGUAGE: "language",
+        _T_CHINESE: " Chinese",
+        _T_HAO: "很好",
+        _T_JU: "。",
+    }
+
+    def decode(self, tokens, skip_special_tokens=True):
+        return "".join(
+            "[PAD151704]" if int(t) == _T_SEP else self.VOCAB[int(t)]
+            for t in tokens
+        )
+
+
+def test_header_cut_by_the_rollback_window_is_not_committed():
+    """The separator stayed in the speculative tail → the stable side is
+    the header, not body text."""
+    dec = _asr()._OnlineDecoder(_HeaderTokenizer())
+
+    # The model emitted "language Chinese[PAD151704]很好。" but the
+    # rollback window only confirmed the first two tokens.
+    delta, committed, unfixed, stable_commit = dec.add(
+        [_T_LANGUAGE, _T_CHINESE], [_T_SEP, _T_HAO, _T_JU])
+
+    assert delta == ""
+    assert committed == ""
+    assert unfixed == "很好。"
+    # The header must not enter the committed **token** stream either:
+    # the model would continue after "language Chinese" instead of after
+    # the separator, and the final text would glue the head onto the body.
+    assert stable_commit == []
+    # …but the header still names the language.
+    assert dec.language == "Chinese"
+
+
+def test_header_in_the_stable_side_is_stripped_from_the_body():
+    dec = _asr()._OnlineDecoder(_HeaderTokenizer())
+
+    delta, committed, unfixed, stable_commit = dec.add(
+        [_T_LANGUAGE, _T_CHINESE, _T_SEP, _T_HAO, _T_JU], [])
+
+    assert delta == "很好。"
+    assert committed == "很好。"
+    assert dec.language == "Chinese"
+    # The whole stable side goes into the token stream — the header and
+    # the separator included, so the model continues after the separator.
+    assert stable_commit == [_T_LANGUAGE, _T_CHINESE, _T_SEP, _T_HAO, _T_JU]
+
+
+def test_a_header_only_round_commits_nothing():
+    """Silence: the model emits the header and nothing else."""
+    dec = _asr()._OnlineDecoder(_HeaderTokenizer())
+
+    delta, committed, unfixed, stable_commit = dec.add(
+        [], [_T_LANGUAGE, _T_CHINESE, _T_SEP])
+
+    assert delta == ""
+    assert committed == ""
+    assert stable_commit == []
+    assert dec.language == "Chinese"
+
+
+def test_an_empty_header_does_not_wipe_the_language():
+    """A header piece may be empty — that must not clear the language.
+
+    The old code took the language from the side that carried the
+    separator, so a separator sitting at the very front of the
+    speculative tail wiped the language to "".
+    """
+    dec = _asr()._OnlineDecoder(_HeaderTokenizer())
+
+    dec.add([_T_LANGUAGE, _T_CHINESE, _T_SEP, _T_HAO], [])
+    assert dec.language == "Chinese"
+
+    # The speculative side starts with the separator → no header text at
+    # all on this side.
+    dec.add([], [_T_SEP, _T_HAO])
+    assert dec.language == "Chinese"
+
+
+def _scripted_backend(monkeypatch, rounds, tokenizer):
+    """A backend whose LLM replays ``rounds`` — one token list per round.
+
+    Everything that needs the NPU (mel, encoder, LLM) is replaced; the
+    parts under test — the rollback window, the committed token stream
+    and the decoder — run for real.
+    """
+    from wdnai.backends._common import StreamSink
+
+    m = _asr()
+    monkeypatch.setattr(
+        m, "_log_mel_spectrogram",
+        lambda audio, filters: np.zeros((1, 1), dtype=np.float32),
+    )
+
+    backend = object.__new__(m.ASRBackend)
+    backend.tokenizer = tokenizer
+    backend.sink = StreamSink(tokenizer=tokenizer)
+    backend._online_streams = {}
+    backend._stream_ttl_sec = 120.0
+    backend._mel_filters = None
+    backend._embeds_dim = 4
+    backend._prefix_embeds = np.zeros((2, 4), dtype=np.float16)
+    backend._postfix_embeds = np.zeros((2, 4), dtype=np.float16)
+    backend.embeds = np.zeros((160000, 4), dtype=np.float16)
+    backend._run_audio_encoder = lambda mel: np.zeros((1, 4), dtype=np.float16)
+
+    class _ScriptedLLM:
+        def __init__(self):
+            self.idx = 0
+
+        def session_run(self, **kw):
+            tokens = rounds[self.idx] if self.idx < len(rounds) else []
+            self.idx += 1
+            backend.sink.tokens.extend(tokens)
+            return 0, (0, 0, 0.0, 0.0)
+
+    backend.rknn_llm = _ScriptedLLM()
+    return backend
+
+
+def test_the_header_never_leaks_into_the_transcript(monkeypatch):
+    """A whole session whose header keeps being cut by the rollback window.
+
+    Before the fix the stable side of rounds 6 and 7 was committed as
+    body text, so the transcript started with "language" and then
+    "language Chinese".
+    """
+    m = _asr()
+    tok = _HeaderTokenizer()
+    header = [_T_LANGUAGE, _T_CHINESE, _T_SEP]
+    body = [_T_HAO, _T_JU]
+    rounds = [
+        header,                         # silence — the header only
+        header + body,                  # warm-up — nothing is confirmed
+        header + body,
+        header + body,
+        header + body,                  # 5 tokens → the window confirms none
+        header + body + body[:1],       # 6 → 1 confirmed: "language"
+        header + body + body[:1] * 2,   # 7 → 2 confirmed: "language Chinese"
+        header + body + body[:1] * 3,   # 8 → 3 confirmed: header + separator
+        body * 3,                       # the model continues the body
+        [body[1]],                      # the last block
+    ]
+    backend = _scripted_backend(monkeypatch, rounds, tok)
+    state = backend._new_stream_state("s1", {})
+
+    for i in range(len(rounds)):
+        backend._run_online_block(
+            state, np.zeros(16000, dtype=np.float32),
+            is_last=(i == len(rounds) - 1),
+            chunk_start_sec=state.chunk_start_sec,
+            on_asr_commit=None,
+        )
+
+    # The header never became body text.
+    assert state.decoder.committed == "很好。"
+    assert "language" not in state.decoder.committed
+    # The committed token stream carries the separator — it never holds a
+    # bare header (that would make the model continue after the header
+    # instead of after the separator, gluing the head onto the body).
+    assert m.LANGUAGE_SEP_TOKEN in state.committed_token_ids
+    # …and the final transcript has the clean "language <lang>\n<body>"
+    # shape.
+    final = state.decoder.final_text(state.committed_token_ids, tok)
+    assert final == "language Chinese\n很好。"
+
+
+@pytest.mark.skipif(
+    not os.path.exists(_REAL_TOKENIZER),
+    reason="needs the Qwen3-ASR model folder",
+)
+def test_the_real_tokenizer_keeps_the_separator_as_text():
+    """The separator is **not** an HF special token — it stays visible.
+
+    The decoder looks for the literal ``[PAD151704]``; if the model
+    folder ever rendered it differently the header split would silently
+    stop working.
+    """
+    from wdnai.gguf_tokenizer import load_tokenizer_from_gguf
+
+    tok = load_tokenizer_from_gguf(_REAL_TOKENIZER)
+    assert tok.decode([_T_SEP], skip_special_tokens=True) == "[PAD151704]"
+    assert tok.decode(
+        [_T_LANGUAGE, _T_CHINESE], skip_special_tokens=True,
+    ) == "language Chinese"
+
+
+# --------------------------------------------------------------------------- #
+# 7) Real hardware — incremental N blocks == file N blocks
 # --------------------------------------------------------------------------- #
 @pytest.mark.skipif(
     not os.environ.get("WDNAI_ASR_NPU"),
