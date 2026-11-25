@@ -182,6 +182,27 @@ kWindowLen = kChunkSize + kLeftContextSize  # 50 frames
 kTotalUpsample = 1920
 kSampleRate = 24000
 
+#: **首窗帧数** —— 首个解码窗口攒多少帧就开声。
+#:
+#: ⚠️ **上游行为是「硬等满 50 帧」**（= :data:`kWindowLen`）⇒ 实测
+#: 「合成首窗」≈ **3.2 s** —— 同传链路上**最大的一段固定延迟**
+#: （翻译推理只要 0.3 s）。
+#:
+#: ⚠️ **凭什么能提前**：``speech_decoder`` 是**因果**的（分块解码：
+#: 「左上下文 25 帧 + 新 25 帧」）⇒ **首窗没有左上下文** ⇒ **未来的帧
+#: 对已生成的部分没有影响** ⇒ 攒 25 帧就能开声。
+#:
+#: ⚠️ **帧覆盖仍精确（不重不漏）**：首窗吃 **0~24**，下一窗吃 **25~49**，
+#: 再下一窗 **50~74** ……
+#: ⇒ 第二窗的输入块 = 「左上下文 0~24 + 新 25~49」**与上游第二窗的输入块
+#: 逐字节相同** ⇒ 25~49 段的音频**与上游逐字节相同**；只有 0~24 段的
+#: 条件从「右边是未来的帧」变成「右边补零」⇒ 因果解码器不受影响。
+#:
+#: ⇒ 取 **25**（= :data:`kChunkSize`）⇒ 首窗 3.23 s → **2.03 s**。
+#:
+#: ⚠️ **想要上游行为就显式传 50**（``first_window_frames=50``）。
+FIRST_WINDOW_FRAMES = kChunkSize
+
 # Speaker / language tables (taken from cpp/talker.h)
 SPK_ID = {
     "serena": 3066, "vivian": 3065, "uncle_fu": 3010, "ryan": 3061,
@@ -1575,6 +1596,7 @@ class Qwen3TTSDriver:
         stop_event: Optional[threading.Event] = None,
         on_step: Optional[Callable[[int, float], None]] = None,
         on_audio_chunk: Optional[Callable[[np.ndarray, int], None]] = None,
+        first_window_frames: Optional[int] = None,
     ):
         """Synthesise ``text`` and write a WAV.
 
@@ -1583,7 +1605,18 @@ class Qwen3TTSDriver:
         talker mid-flight; ``on_step(n_frames, audio_sec)`` reports
         progress per decoder window; ``on_audio_chunk(audio, sr)``
         streams PCM live to the browser without re-reading the file.
+
+        ``first_window_frames`` —— **首窗攒多少帧就开声**
+        （默认 :data:`FIRST_WINDOW_FRAMES` = 25 ⇒ 首声 ≈ 2.0 s；
+        传 ``kWindowLen`` = 50 ⇒ 上游行为 ≈ 3.2 s）。
+        见 :data:`FIRST_WINDOW_FRAMES` 的说明。
         """
+        # ⚠️ **空文本前置校验** —— 在**任何**重活（加载资源 / 建 prefill /
+        # 起 talker）**之前**就拒掉：空文本合成出来是 0 帧音频 ⇒
+        # 上层只会看到「TTS produced no audio」，看不出是**没给文本**。
+        if not str(text or "").strip():
+            raise ValueError("TTS: empty text")
+
         self.load_resources()
         self.init_text_projection()
         self.init_speech_decoder()
@@ -1611,6 +1644,7 @@ class Qwen3TTSDriver:
                 stop_event=stop_event,
                 on_step=on_step,
                 on_audio_chunk=on_audio_chunk,
+                first_window_frames=first_window_frames,
             )
             print(
                 f"[talker+decoder] {len(self.collected_codes)} frames, "
@@ -1634,6 +1668,7 @@ class Qwen3TTSDriver:
         stop_event: Optional[threading.Event] = None,
         on_step: Optional[Callable[[int, float], None]] = None,
         on_audio_chunk: Optional[Callable[[np.ndarray, int], None]] = None,
+        first_window_frames: Optional[int] = None,
     ):
         """Run talker + decoder worker with stop + progress hooks."""
         with self.lock:
@@ -1651,7 +1686,7 @@ class Qwen3TTSDriver:
         decoder_t = threading.Thread(
             target=self._decoder_worker_with_stop,
             name="qwen3tts-wdnai",
-            args=(stop_event, on_step, on_audio_chunk),
+            args=(stop_event, on_step, on_audio_chunk, first_window_frames),
             daemon=True,
         )
         decoder_t.start()
@@ -1692,12 +1727,17 @@ class Qwen3TTSDriver:
         stop_event: Optional[threading.Event],
         on_step: Optional[Callable[[int, float], None]],
         on_audio_chunk: Optional[Callable[[np.ndarray, int], None]],
+        first_window_frames: Optional[int] = None,
     ):
         """Consume frames from ``self.frame_queue`` and stream decoded audio.
 
         Mirrors the upstream ``_decoder_worker`` but checks ``stop_event``
         on every loop iteration and emits ``on_step`` / ``on_audio_chunk``
         callbacks after each decoded window.
+
+        ``first_window_frames`` —— **首窗攒多少帧就开声**
+        （默认 :data:`FIRST_WINDOW_FRAMES` = 25；传 50 ⇒ 上游行为）。
+        见 :data:`FIRST_WINDOW_FRAMES` 的说明（帧覆盖仍精确，不重不漏）。
         """
 
         def _get(timeout):
@@ -1709,11 +1749,20 @@ class Qwen3TTSDriver:
         def _stopped():
             return stop_event is not None and stop_event.is_set()
 
+        # ⚠️ **首窗帧数** —— 夹在 [1, kWindowLen]；``None`` ⇒ 默认 25。
+        try:
+            first_n = int(first_window_frames) if first_window_frames else 0
+        except (TypeError, ValueError):
+            first_n = 0
+        if first_n <= 0:
+            first_n = FIRST_WINDOW_FRAMES
+        first_n = max(1, min(first_n, kWindowLen))
+
         buffer = []
         prev_context = []
 
-        # First window: collect up to 50 frames, decode.
-        while len(buffer) < kWindowLen and not _stopped():
+        # First window: collect up to ``first_n`` frames, decode.
+        while len(buffer) < first_n and not _stopped():
             frame = _get(0.1)
             if frame is None:
                 if self._talker_done_event.is_set():
@@ -1886,6 +1935,14 @@ class TTSBackend:
         stop_event = overrides.get("stop_event", None)
         on_step = overrides.get("on_step", None)
         on_audio_chunk = overrides.get("on_audio_chunk", None)
+        # ⚠️ **首窗帧数**（同传链路用来少等 ~1.2 s）—— 调用方显式给了才用，
+        # 没给就由 driver 用默认值（:data:`FIRST_WINDOW_FRAMES` = 25）。
+        first_window_frames = overrides.get("first_window_frames", None)
+        if first_window_frames is not None:
+            try:
+                first_window_frames = int(first_window_frames)
+            except (TypeError, ValueError):
+                first_window_frames = None
 
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as fp:
             tmp_path = fp.name
@@ -1898,6 +1955,7 @@ class TTSBackend:
                 play=not no_play, volume=volume, audio_device=None,
                 stop_event=stop_event, on_step=on_step,
                 on_audio_chunk=on_audio_chunk,
+                first_window_frames=first_window_frames,
             )
             if audio is None or audio.size == 0:
                 raise RuntimeError("TTS produced no audio")

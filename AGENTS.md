@@ -799,9 +799,44 @@ async with LLMSession(model=model, npu=0) as sess:    # 多卡场景选第 1 张
         volume=0.1,                          # 0.0~1.0 线性缩放 live PCM
         no_play=False,                       # True 时只产 WAV bytes 不出声
         non_streaming_mode=False,
+        first_window_frames=25,              # 首窗攒多少帧就开声（默认 25）
     )
     wav_bytes = result.attachment[0].data   # 24 kHz mono 32-bit IEEE float (format tag 3)
 ```
+
+#### 首窗帧数（`first_window_frames`）
+
+`respond(..., first_window_frames=N)` ⇒ `run_with_progress` ⇒ 解码 worker 的
+首窗。**默认 `FIRST_WINDOW_FRAMES = 25`**（传 `50` ⇒ 上游行为）。
+
+上游实现里首窗**硬等满 50 帧**（= `kWindowLen`）⇒ 实测首声 **3.56 s** ——
+同传链路上**最大的一段固定延迟**（翻译推理只要 0.3 s）。
+
+⚠️ **凭什么能提前**：`speech_decoder` 是**因果**的（分块解码：「左上下文
+25 帧 + 新 25 帧」）⇒ **首窗没有左上下文** ⇒ **未来的帧对已生成的部分
+没有影响** ⇒ 攒 25 帧就能开声。
+
+⚠️ **帧覆盖仍精确（不重不漏）**：首窗吃 **0~24**，下一窗吃 **25~49** ……
+⇒ 第二窗的输入块 = 「左上下文 0~24 + 新 25~49」**与上游第二窗逐字节
+相同** ⇒ 25~49 段的音频与上游相同；只有 0~24 段的右边从「未来的帧」
+变成「补零」⇒ 因果解码器不受影响。
+
+**实测（2026-11-25，板端 `tools/probes/interp/m20_tts_first_window.py`）**：
+
+| 首窗 | 首声延迟 | 首段 RMS | 接缝跳变 / 自然跳变基线 |
+|---|---|---|---|
+| 25 帧（默认） | **2.10 / 2.24 s** | 0.0405 / 0.0362 | 1.65 / 0.17 |
+| 50 帧（上游） | 3.56 / 3.56 s | 0.0339 / 0.0417 | 1.29 / 1.43 |
+
+⇒ **快 ~1.3 s**；跨配置互相关与同配置基线**同量级**（采样噪声主导）
+⇒ 音频未劣化、接缝在自然跳变量级内。
+
+⚠️ **下限是 25 帧**：首窗必须**盖住窗间隔**（`F × 0.08 s ≥ 1.9 s` ⇒
+`F ≥ 24`）⇒ 再小会出现可听的静默（`starved`）。
+
+⚠️ **空文本前置校验**：`run_with_progress` 在**任何**重活之前就拒掉空
+文本（`ValueError("TTS: empty text")`）—— 空文本合成出来是 0 帧音频，
+上层只会看到「TTS produced no audio」，看不出是**没给文本**。
 
 > ⚠️ **采样参数的 `top_p` 不能是 1.0**（RKNN3 runtime 1.2.0 的坑）。
 >
