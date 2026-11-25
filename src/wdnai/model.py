@@ -886,8 +886,8 @@ _QWEN3_VL_EMBEDDING_2B_DIR_NAME = "Qwen3-VL-Embedding-2B"
 _QWEN3_VL_EMBEDDING_2B_REQUIRED = (
     "llm_Qwen3-VL-Embedding-2B.1828.rknn",
     "llm_Qwen3-VL-Embedding-2B.weight",
-    "vision_Qwen3-VL-Embedding-2B.1828.rknn",
-    "vision_Qwen3-VL-Embedding-2B.weight",
+    "vision_Qwen3-VL-Embedding-2B.640x384.1828.rknn",
+    "vision_Qwen3-VL-Embedding-2B.640x384.weight",
     "Qwen3-VL-Embedding-2B.embed.bin",
     "Qwen3-VL-Embedding-2B.tokenizer.gguf",
 )
@@ -912,7 +912,7 @@ def _default_qwen3_vl_embedding_2b_paths() -> dict:
     d = _qwen3_vl_embedding_2b_dir()
     return {
         "rknn_llm_path":   str(d / "llm_Qwen3-VL-Embedding-2B.1828.rknn"),
-        "rknn_vision_path": str(d / "vision_Qwen3-VL-Embedding-2B.1828.rknn"),
+        "rknn_vision_path": str(d / "vision_Qwen3-VL-Embedding-2B.640x384.1828.rknn"),
         "tokenizer_path":  str(d / "Qwen3-VL-Embedding-2B.tokenizer.gguf"),
         "embed_path":      str(d / "Qwen3-VL-Embedding-2B.embed.bin"),
     }
@@ -1826,12 +1826,18 @@ class SystemLanguageModel:
     def qwen3_vl_embedding(cls) -> ModelSpec:
         """Return a :class:`ModelSpec` pre-bound to the Qwen3-VL-Embedding-2B files.
 
-        Retrieval embedding model (no token generation): the LLM is run via the
-        plain ``RKNN3Lite`` path with manual inputs and returns a normalized
+        Retrieval embedding model (no token generation): the LLM returns a normalized
         2048-dim vector. Expected at ``/userdata/models/Qwen3-VL-Embedding-2B/``
         (override the root with the ``WDNAI_MODELS_DIR`` environment variable,
         or pin the directory itself with ``WDNAI_QWEN3_VL_EMBEDDING_2B_DIR``);
         missing files raise :class:`FileNotFoundError`.
+
+        The vision pair is the **640×384** export (input tensor
+        ``[1, 384, 640, 3]``, 240 image tokens per frame — it is **not**
+        square, so the backend letterboxes to ``(640, 384)``). The LLM is
+        the **1k-context** export (``max_context_len=1024``): the token
+        budget allows **4 frames** per chunk (991 prompt tokens), which is
+        exactly what the retrieval slicer sends (``SLICE_MAX_FRAMES=4``).
         """
         _verify_qwen3_vl_embedding_2b_files()
         return ModelSpec(
@@ -1841,8 +1847,8 @@ class SystemLanguageModel:
             target="rk1820",
             core_mask=0xFF,
             vocab_size=151936,
-            image_size=576,
-            max_context_len=2048,
+            image_size=640,
+            max_context_len=1024,
             **{**_default_qwen3_vl_embedding_2b_paths()},
         )
 

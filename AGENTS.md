@@ -240,12 +240,15 @@ name `wdnai`, distribution name `wdnai`.
 - `src/wdnai/backends/embedding.py` — `EmbeddingBackend` (kind=
   "embedding"): loads llm/vision `.1828.rknn` + `.weight` + embed.bin
   + tokenizer under `WDNAI_MODELS_DIR/Qwen3-VL-Embedding-2B`, feeds
-  vision at 576x576 via `letterbox_resize` (so PyAV-decoded frames
-  with arbitrary aspect ratios get grey-padded squares, never
-  stretched), exposes `embed_text(text)` and
-  `embed_video_chunk(frames, text="")` returning L2-normalized
-  2048-dim vectors (the LLM runs through the plain RKNN3Lite path,
-  no token generation).
+  vision at the export's **native canvas** via `letterbox_resize`
+  (currently 640×384 — non-square is supported; PyAV-decoded frames
+  with arbitrary aspect ratios get grey-padded, never stretched).
+  The per-frame image-token count is read off the vision output tensor
+  (640×384 → 240 tokens) instead of a hard-coded constant, and the LLM
+  is the 1k-context export — exactly 4 frames fit (991 prompt tokens).
+  Exposes `embed_text(text)` and `embed_video_chunk(frames, text="")`
+  returning L2-normalized 2048-dim vectors (the LLM runs through the
+  plain RKNN3Lite path, no token generation).
 - `src/wdnai/backends/locate_anything.py` — `LocateAnythingBackend`
   (kind="grounding"): LocateAnything grounding model — pairs a
   448×448 vision RKNN encoder with a text LLM RKNN running in

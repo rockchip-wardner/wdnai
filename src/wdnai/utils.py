@@ -24,17 +24,47 @@ def bgr_to_rgb(img_bgr: np.ndarray) -> np.ndarray:
     return img_bgr
 
 
-def letterbox_resize(img: np.ndarray, size: int) -> np.ndarray:
-    """Resize ``img`` to a ``(size, size)`` square **without** stretching.
+SizeSpec = Union[int, tuple, list]
+
+
+def _normalize_canvas_size(size: SizeSpec) -> "tuple[int, int]":
+    """``int`` → ``(size, size)``; ``(w, h)`` / ``[w, h]`` passes through.
+
+    A tuple/list target exists for vision exports whose input tensor is
+    **not square** (e.g. the Qwen3-VL-Embedding 640×384 variant). The
+    ``int`` form keeps the legacy square semantics byte-for-byte.
+    """
+    if isinstance(size, (tuple, list)):
+        if len(size) != 2:
+            raise ValueError(
+                f"letterbox size must be int or (width, height), got {size!r}"
+            )
+        w, h = int(size[0]), int(size[1])
+        if w <= 0 or h <= 0:
+            raise ValueError(f"letterbox canvas must be positive, got {size!r}")
+        return w, h
+    s = int(size)
+    if s <= 0:
+        raise ValueError(f"letterbox canvas must be positive, got {size!r}")
+    return s, s
+
+
+def letterbox_resize(img: np.ndarray, size: SizeSpec) -> np.ndarray:
+    """Resize ``img`` into a letterbox canvas **without** stretching.
+
+    ``size`` is either an ``int`` (legacy square canvas, ``(size, size)``)
+    or a ``(width, height)`` pair for non-square vision exports like the
+    Qwen3-VL-Embedding 640×384 variant.
 
     Behaviour:
 
-    * The longer side of ``img`` is scaled so it equals ``size``.
-    * The shorter side is scaled by the same factor and the result is
-      centred inside a ``(size, size)`` canvas; the remaining border is
-      filled with grey ``(114, 114, 114)`` (BGR; the ImageNet mean that
-      Qwen-VL's official ``smart_resize`` and most letterbox pipelines
-      use as the "empty patch" colour).
+    * The image is scaled by ``min(cw / w, ch / h)`` so it fits inside
+      the canvas; for an ``int`` target this is exactly "the longer side
+      equals ``size``".
+    * The scaled image is centred inside the canvas; the remaining
+      border is filled with grey ``(114, 114, 114)`` (BGR; the ImageNet
+      mean that Qwen-VL's official ``smart_resize`` and most letterbox
+      pipelines use as the "empty patch" colour).
     * The original aspect ratio is preserved exactly — never stretched.
 
     This is the only image-resize entry point the SDK exposes. Calling
@@ -50,19 +80,19 @@ def letterbox_resize(img: np.ndarray, size: int) -> np.ndarray:
     Interpolation follows the same direction-aware rule the legacy
     ``resize`` used:
 
-    * downsample (``size < max(h, w)``) → ``cv2.INTER_AREA`` (averages
+    * downsample (``scale < 1``) → ``cv2.INTER_AREA`` (averages
       every source pixel covered by each destination cell, preserves
       anti-aliased mean intensity for small high-frequency content
       like license-plate strokes).
-    * upsample (``size > max(h, w)``) → ``cv2.INTER_CUBIC`` (sharper
+    * upsample (``scale > 1``) → ``cv2.INTER_CUBIC`` (sharper
       than bilinear for 4×-class upscales).
     * isometric (equal) → ``cv2.INTER_LINEAR``.
 
     Edge cases:
 
-    * Square input at exact target size: returns a copy of the input
-      padded to the canvas (the paste into a fresh canvas already
-      forces a copy, so callers may mutate the returned array freely).
+    * Input already at the exact canvas size: returns a copy of the
+      input pasted onto a fresh canvas (so callers may mutate the
+      returned array freely).
     * 1-channel or 4-channel input: the canvas is filled with the
       matching fill value broadcast along the channel axis
       (``(114, 114, 114)`` becomes ``114`` for grayscale, ``(114,114,114,114)``
@@ -87,20 +117,28 @@ class LetterboxMeta(NamedTuple):
     Attributes
     ----------
     size : int
-        Canvas edge length (e.g. 384).
+        Canvas edge length for the legacy square form (e.g. 384). For a
+        ``(width, height)`` target this mirrors ``canvas_w`` and is kept
+        only for backwards compatibility — read ``canvas_w`` /
+        ``canvas_h`` instead.
     orig_h, orig_w : int
         Original image height / width.
     scale : float
-        ``size / max(orig_h, orig_w)`` — uniform scale applied to both
-        axes. Inverse of the scaling done inside ``letterbox_resize``.
+        Uniform scale applied to both axes —
+        ``min(canvas_w / orig_w, canvas_h / orig_h)``. For a square
+        canvas this equals ``size / max(orig_h, orig_w)``.
     content_h, content_w : int
         Pixel size of the centred content area inside the canvas
         (``round(orig_h * scale)`` / ``round(orig_w * scale)``).
     pad_top, pad_left : int
         Grey-padding offset of the content area's top-left corner
-        inside the canvas. Always ``(size - content_*) // 2``; the
-        opposite-side padding is ``size - content_* - pad_*`` and may
-        differ by 1 pixel for odd ``size - content_*`` differences.
+        inside the canvas. Always ``(canvas_h - content_h) // 2`` /
+        ``(canvas_w - content_w) // 2``; the opposite-side padding may
+        differ by 1 pixel.
+    canvas_w, canvas_h : int
+        Actual canvas dimensions. ``0`` means "fall back to ``size``"
+        (objects built by older callers); all constructors here set
+        them.
     """
 
     size: int
@@ -111,10 +149,12 @@ class LetterboxMeta(NamedTuple):
     content_w: int
     pad_top: int
     pad_left: int
+    canvas_w: int = 0
+    canvas_h: int = 0
 
 
 def letterbox_resize_with_meta(
-    img: np.ndarray, size: int,
+    img: np.ndarray, size: SizeSpec,
 ) -> tuple:
     """Same as :func:`letterbox_resize` but also returns the geometry.
 
@@ -139,24 +179,26 @@ def letterbox_resize_with_meta(
             "Image letterbox requires opencv-python; please `pip install opencv-python`"
         ) from e
 
+    canvas_w, canvas_h = _normalize_canvas_size(size)
     h, w = img.shape[:2]
-    s = max(h, w)
-    if s == size and h == w:
-        canvas = np.full((size, size) + img.shape[2:], 114, dtype=img.dtype)
+    if h == canvas_h and w == canvas_w:
+        canvas = np.full(
+            (canvas_h, canvas_w) + img.shape[2:], 114, dtype=img.dtype
+        )
         canvas[...] = img
         meta = LetterboxMeta(
-            size=size, orig_h=h, orig_w=w, scale=1.0,
-            content_h=size, content_w=size, pad_top=0, pad_left=0,
+            size=canvas_w, orig_h=h, orig_w=w, scale=1.0,
+            content_h=canvas_h, content_w=canvas_w, pad_top=0, pad_left=0,
+            canvas_w=canvas_w, canvas_h=canvas_h,
         )
         return canvas, meta
 
-    scale = size / s
-    nh, nw = int(round(h * scale)), int(round(w * scale))
-    nh = max(1, nh)
-    nw = max(1, nw)
-    if size < s:
+    scale = min(canvas_w / w, canvas_h / h)
+    nh = max(1, min(int(round(h * scale)), canvas_h))
+    nw = max(1, min(int(round(w * scale)), canvas_w))
+    if scale < 1.0:
         interp = cv2.INTER_AREA
-    elif size > s:
+    elif scale > 1.0:
         interp = cv2.INTER_CUBIC
     else:
         interp = cv2.INTER_LINEAR
@@ -165,17 +207,20 @@ def letterbox_resize_with_meta(
     fill = 114
     if img.ndim == 3:
         if img.shape[2] == 1:
-            canvas = np.full((size, size, 1), fill, dtype=img.dtype)
+            canvas = np.full((canvas_h, canvas_w, 1), fill, dtype=img.dtype)
         else:
-            canvas = np.full((size, size, img.shape[2]), fill, dtype=img.dtype)
+            canvas = np.full(
+                (canvas_h, canvas_w, img.shape[2]), fill, dtype=img.dtype
+            )
     else:
-        canvas = np.full((size, size), fill, dtype=img.dtype)
-    pad_top = (size - nh) // 2
-    pad_left = (size - nw) // 2
+        canvas = np.full((canvas_h, canvas_w), fill, dtype=img.dtype)
+    pad_top = (canvas_h - nh) // 2
+    pad_left = (canvas_w - nw) // 2
     canvas[pad_top:pad_top + nh, pad_left:pad_left + nw] = resized
     meta = LetterboxMeta(
-        size=size, orig_h=h, orig_w=w, scale=scale,
+        size=canvas_w, orig_h=h, orig_w=w, scale=scale,
         content_h=nh, content_w=nw, pad_top=pad_top, pad_left=pad_left,
+        canvas_w=canvas_w, canvas_h=canvas_h,
     )
     return canvas, meta
 
@@ -208,10 +253,12 @@ def unletterbox_bbox(
         raise ValueError(
             f"bbox must have 4 elements, got {len(bbox_1000)}: {bbox_1000!r}"
         )
+    canvas_w = meta.canvas_w or meta.size
+    canvas_h = meta.canvas_h or meta.size
     raw = [float(v) for v in bbox_1000]
     # 0-1000 -> canvas pixels
-    canvas_xs = [v / 1000.0 * meta.size for v in (raw[0], raw[2])]
-    canvas_ys = [v / 1000.0 * meta.size for v in (raw[1], raw[3])]
+    canvas_xs = [v / 1000.0 * canvas_w for v in (raw[0], raw[2])]
+    canvas_ys = [v / 1000.0 * canvas_h for v in (raw[1], raw[3])]
     # subtract padding -> content pixels (may be negative if bbox
     # strayed into the grey border; ``clamp`` handles that below)
     content_xs = [cx - meta.pad_left for cx in canvas_xs]

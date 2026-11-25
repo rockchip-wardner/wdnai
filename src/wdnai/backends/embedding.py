@@ -22,7 +22,7 @@ from ._common import load_embed_table, load_tokenizer, resolve_device_id
 
 VOCAB_SIZE = 151936
 DIM = 2048
-FRAME_TOKENS = 324
+FRAME_TOKENS = 240
 DEFAULT_INSTRUCTION = "Represent the user's input."
 
 
@@ -87,6 +87,27 @@ class EmbeddingBackend:
         ) != 0:
             raise RuntimeError("llm init_runtime failed")
 
+        # Per-frame image-token count comes from the vision export itself
+        # (such as 576×576 → 324, 640×384 → 240, 1024×576 → 576).
+        self._frame_tokens = self._probe_frame_tokens()
+
+    def _probe_frame_tokens(self) -> int:
+        """Number of image tokens one frame produces (from the RKNN output)."""
+        rt = getattr(self, "rknn_vision", None)
+        if rt is None:
+            return FRAME_TOKENS
+        try:
+            outs = rt.get_outputs_tensor_attr()
+        except Exception:  # noqa: BLE001
+            return FRAME_TOKENS
+        if not outs:
+            return FRAME_TOKENS
+        try:
+            n = int(outs[0].shape[0])
+        except Exception:  # noqa: BLE001
+            return FRAME_TOKENS
+        return n if n > 0 else FRAME_TOKENS
+
     # ------------------------------------------------------------------ #
     # Prompt / input assembly
     # ------------------------------------------------------------------ #
@@ -113,12 +134,13 @@ class EmbeddingBackend:
         batch = int(input_attr.shape[0])
         h, w = int(input_attr.shape[1]), int(input_attr.shape[2])
         img = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        # Letterbox instead of plain resize: the source frame may be any
-        # aspect ratio (PyAV decode / user upload), and the Qwen3-VL
-        # vision RKNN was trained on square inputs. Plain resize would
-        # stretch a 16:9 frame into a square and distort embeddings.
-        if (img.shape[0], img.shape[1]) != (h, w) or img.shape[0] != img.shape[1]:
-            img = letterbox_resize(img, h)
+        # Letterbox to the vision export's exact canvas (which may be
+        # non-square, e.g. 640×384): the source frame may be any aspect
+        # ratio (PyAV decode / user upload), and the Qwen3-VL vision RKNN
+        # was trained against letterboxed data. Plain resize would
+        # stretch a 16:9 frame and distort embeddings.
+        if (img.shape[0], img.shape[1]) != (h, w):
+            img = letterbox_resize(img, (w, h))
         feature = img.reshape(1, h, w, 3)
         if batch == 2:
             feature = np.concatenate([feature, feature], axis=0)
@@ -141,8 +163,8 @@ class EmbeddingBackend:
         if n_tokens > self._max_seq_len:
             raise RuntimeError(
                 f"prompt too long: {n_tokens} tokens > max_seq_len "
-                f"{self._max_seq_len}; reduce chunk_seconds (6 frames + "
-                "template <= ~1980)")
+                f"{self._max_seq_len}; reduce the number of frames "
+                f"(each frame is {self._frame_tokens} image tokens)")
         if video_feature is not None:
             expected = int(image_mask.sum())
             actual = video_feature.shape[0]
@@ -197,7 +219,8 @@ class EmbeddingBackend:
         n_frames = len(frames)
         while n_frames > 1:
             prompt = self._build_prompt(
-                text, with_video=True, frame_tokens=FRAME_TOKENS, n_frames=n_frames)
+                text, with_video=True,
+                frame_tokens=self._frame_tokens, n_frames=n_frames)
             if len(self.tokenizer(prompt, add_special_tokens=False)["input_ids"]) <= self._max_seq_len:
                 break
             n_frames -= 1
