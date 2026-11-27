@@ -61,8 +61,8 @@ class ModelSpec:
     """All static configuration + dynamic paths needed for a single model."""
 
     name: str
-    kind: str                                # "llm" | "vlm" | "tts" | "omni" | "asr" | "embedding" | "grounding" | "image" | "decision"
-    variant: str                             # "qwen2.5" | "qwen3" | "qwen2.5-vl" | "qwen3-vl" | "qwen2.5-omni" | "qwen3-tts" | "qwen3-asr" | "qwen3-vl-embedding" | "qwen-image-2.1" | "intern-decision"
+    kind: str                                # "llm" | "vlm" | "tts" | "omni" | "asr" | "embedding" | "grounding" | "image" | "decision" | "avatar"
+    variant: str                             # "qwen2.5" | "qwen3" | "qwen2.5-vl" | "qwen3-vl" | "qwen2.5-omni" | "qwen3-tts" | "qwen3-asr" | "qwen3-vl-embedding" | "qwen-image-2.1" | "intern-decision" | "lite-avatar"
 
     # ---- LLM / VLM / TTS / Omni / ASR resources ----
     # kind=llm uses rknn_path / weight_path; kind=vlm uses rknn_llm_path / rknn_vision_path;
@@ -80,8 +80,20 @@ class ModelSpec:
     omni_model_dir: str = ""
     asr_model_dir: str = ""
     image_model_dir: str = ""
+    #: kind=avatar uses avatar_model_dir —— 数字人的**素材目录**：RKNN 权重
+    #: （嘴型 / fbank / encoder / decoder）+ ``avatars/<形象 id>/`` 形象素材。
+    avatar_model_dir: str = ""
     embed_path: str = ""
     tokenizer_path: str = ""
+
+    # ---- 数字人（LiteAvatar）--------------------------------------------
+    #: decoder 的工作档位（正方形边长）。256 / 384 / 512 —— 决定参考帧的
+    #: 裁剪尺寸、decoder 的输入分辨率与输出帧尺寸。384 是当前生产档位。
+    avatar_render_size: int = 384
+    #: 是否启用「照片色彩校正」—— 把模型重绘的嘴部调回实拍风格
+    #: （增益图 = 实拍参考帧 / 模型中性重绘，逐通道对数域高斯平滑后
+    #: 钳在 [0.55, 1.8]）。关掉它嘴部会出现明显的「假牙竖条」伪影。
+    avatar_color_correction: bool = True
 
     # ---- Depth Anything V3: three-stage (local → global → head) export ----
     # DA3 is not one RKNN but three: ``local`` turns每张图 into tokens,
@@ -1346,6 +1358,23 @@ def _default_depth_anything_v3_paths() -> dict:
 _QWEN3_TTS_DIR_NAME = "Qwen3-TTS"
 
 
+#: Directory name the LiteAvatar (数字人) package lives in, under the models root.
+_LITE_AVATAR_DIR_NAME = "Lite-Avatar"
+
+
+def _lite_avatar_dir() -> Path:
+    """Resolve the LiteAvatar (数字人) model directory.
+
+    Override via the ``WDNAI_LITE_AVATAR_DIR`` env var (full path); fallback
+    ``$WDNAI_MODELS_DIR/Lite-Avatar`` (which itself defaults to
+    ``/userdata/models/Lite-Avatar`` when ``WDNAI_MODELS_DIR`` is unset).
+    Mirrors ``_qwen3_tts_dir`` so every model dir honors the same
+    ``WDNAI_MODELS_DIR`` root.
+    """
+    override = _os.environ.get("WDNAI_LITE_AVATAR_DIR")
+    return Path(override) if override else _models_root() / _LITE_AVATAR_DIR_NAME
+
+
 def _qwen3_tts_dir() -> Path:
     """Resolve the Qwen3-TTS model directory.
 
@@ -2000,4 +2029,42 @@ class SystemLanguageModel:
                 "noise_fresh": True,
                 "noise_seed": 0,
             },
+        )
+
+    # ---- 数字人（LiteAvatar）-------------------------------------------
+    @classmethod
+    def lite_avatar(cls) -> ModelSpec:
+        """Return a :class:`ModelSpec` pre-bound to the LiteAvatar package.
+
+        数字人（2D 形象）—— **音频进、视频帧出**，跑在 RK3588 **内置 NPU**
+        上（不是 RK182x 协卡）。素材目录在
+        ``$WDNAI_MODELS_DIR/Lite-Avatar``（默认 ``/userdata/models/Lite-Avatar``；
+        override the root with ``WDNAI_MODELS_DIR`` or pin the directory
+        itself with ``WDNAI_LITE_AVATAR_DIR``）。
+
+        目录内容::
+
+            Lite-Avatar/
+            ├── enc_b168_v4_fp16.rknn          # Paraformer encoder（NPU）
+            ├── fbank_spec_b160000_fp16.rknn   # fbank 频谱前端（NPU）
+            ├── model_1_w8a8_ah0.9999.rknn     # 嘴型模型（NPU）
+            └── avatars/<形象 id>/              # 形象素材（每个形象一份）
+                ├── net_decode.rknn            # decoder（NPU）
+                ├── net_decode_{384,512}.rknn  # 其它档位
+                ├── net_encode.npz             # 参考帧编码器权重（零 torch）
+                ├── bs_proj.npz                # AdaIN 调制投影权重（零 torch）
+                ├── ref_frames_bg/             # 同源参考帧 ×150
+                └── ...
+
+        ⚠️ **不占 EP 协卡**：数字人只用板子自带的 NPU，所以这个模型在算力页
+        上是「本机 NPU only」实例（``requires_cards = 0``）。
+        """
+        return ModelSpec(
+            name="lite-avatar",
+            kind="avatar",
+            variant="lite-avatar",
+            target="rk3588",
+            core_mask=0xFF,
+            avatar_model_dir=str(_lite_avatar_dir()),
+            avatar_render_size=384,
         )

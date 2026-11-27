@@ -37,6 +37,13 @@ dependencies = [
     # 下界取 3.1.0（与 transformers 的 chat-template extra 一致），不设上界：
     # Jinja2 的 Environment / from_string API 自 3.1 起稳定。
     "jinja2>=3.1.0",
+    # scipy —— **数字人后端**（backends/avatar.py）的嘴型参数低通平滑：
+    # 4 阶 Butterworth（cutoff 10 Hz / 采样率 30 Hz）+ filtfilt，与原版
+    # ``Audio2Mouth.mouth_smooth`` 逐字一致（滤波器不同的话，嘴部抖动
+    # 肉眼可见）。数字人整条链路不需要 torch，但需要 scipy。
+    # 放在这里而不是 wdnwebui 的 requirements —— 用到它的是 SDK 的后端，
+    # 声明在 SDK 里才能保证「装 SDK 就够」。
+    "scipy>=1.7",
 ]
 
 [project.optional-dependencies]

@@ -64,7 +64,13 @@ from ._librknnsmi import (
     VersionType,
     WorkMode,
 )
-from .attachment import Attachment, AudioAttachment, ImageAttachment, TextAttachment
+from .attachment import (
+    Attachment,
+    AudioAttachment,
+    ImageAttachment,
+    TextAttachment,
+    VideoAttachment,
+)
 from .capability import (
     LEGACY_ALIASES,
     RETIRED_CAPABILITIES,

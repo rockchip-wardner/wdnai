@@ -3,21 +3,30 @@
     Attachment  (base class + legacy factory constructor)
     ├── TextAttachment    — ``kind="text"``  (plain string)
     ├── ImageAttachment   — ``kind="image"`` (one or more BGR ndarray frames)
-    └── AudioAttachment   — ``kind="audio"`` (raw bytes + MIME type)
+    ├── AudioAttachment   — ``kind="audio"`` (raw bytes + MIME type)
+    └── VideoAttachment   — ``kind="video"`` (a sequence of JPEG frames)
 
 New code should construct the explicit subclass
 (``TextAttachment(s)`` / ``ImageAttachment(arr)`` /
-``AudioAttachment(b)``) so the channel is visible at the call site and
-``isinstance`` dispatch at the consumer side is type-safe.
+``AudioAttachment(b)`` / ``VideoAttachment(frames)``) so the channel is
+visible at the call site and ``isinstance`` dispatch at the consumer side is
+type-safe.
 
 The legacy ``Attachment(s)`` / ``Attachment(arr)`` /
 ``Attachment(b"...", kind="audio")`` syntax still works — the base
 class' ``__new__`` routes the call to the matching concrete subclass
-and returns it. There is intentionally no ``VideoAttachment`` subclass:
-the legacy ``kind="video"`` path that sampled 5 frames via cv2 is
-removed; callers wanting video frames now sample themselves (typically
-via ``wdnav.VideoCapture.read0()``) and pass the list as
-``ImageAttachment(frames)``.
+and returns it.
+
+``VideoAttachment`` 与旧的 ``kind="video"`` **不是一回事**
+--------------------------------------------------
+
+旧路径（``Attachment(path, kind="video")``）是用 cv2 从视频文件里采样 5 帧
+—— 那个构造器已经删除，调用方自己采样、自己传帧列表。
+
+现在的 :class:`VideoAttachment` 是**产物载体**：数字人渲染出来的**整段帧
+序列**（每帧 JPEG 编码）。之所以要 JPEG 而不是原始像素：一段 5.5 秒的
+30fps 视频是 171 帧 × 1920×890×3 ≈ 877 MB 原始像素，走 RPC 传输不现实；
+JPEG 编码后约 14 MB，而 ``wdnav`` 的 MPP 硬件编码器可以进一步压。
 """
 from __future__ import annotations
 
@@ -217,6 +226,77 @@ class AudioAttachment(Attachment):
         return f"AudioAttachment(audio={len(self.data)}B, mime={self.mime_type})"
 
 
+class VideoAttachment(Attachment):
+    """一段视频的帧序列 —— 每帧一段 **JPEG** 字节。
+
+    数字人（LiteAvatar）渲染的产物载体：一次 ``avatar_render`` 调用的
+    全部输出帧。
+
+    为什么是 JPEG 而不是原始像素
+    ----------------------------
+
+    一段 5.5 秒 / 30fps 的 1920×890 视频是 171 帧 × 1920×890×3 ≈ **877 MB**
+    原始像素 —— 走 RPC 传输不现实。JPEG 编码后约 **14 MB**。
+
+    为什么是「帧列表」而不是「一个 mp4」
+    ----------------------------------
+
+    帧是**解码器友好**的形态：调用方拿到后可以直接按帧索引取第 N 帧
+    （数字人卡片就是逐帧 HTTP 分发的），不需要再解一次容器；而 mp4 要
+    走 wdnav 的 MPP 解码才能取帧，多一次编解码往返。
+
+    ``frames`` 的元素是**单帧 JPEG** 的完整字节（含 JFIF 头尾）——
+    可以直接 ``cv2.imdecode``，也可以直接写成 ``.jpg`` 文件。
+    """
+
+    kind = "video"
+
+    def __init__(
+        self,
+        frames: List[bytes],
+        *,
+        fps: float = 0.0,
+        width: int = 0,
+        height: int = 0,
+        **_,
+    ) -> None:
+        # The ``**_`` sink absorbs legacy factory kwargs — see
+        # ``TextAttachment.__init__`` for the rationale.
+        if not isinstance(frames, (list, tuple)):
+            raise TypeError(
+                f"VideoAttachment expects a list of JPEG byte strings, "
+                f"got {type(frames).__name__}"
+            )
+        out: List[bytes] = []
+        for i, f in enumerate(frames):
+            if not isinstance(f, (bytes, bytearray)):
+                raise TypeError(
+                    f"VideoAttachment frame {i} must be bytes, "
+                    f"got {type(f).__name__}"
+                )
+            out.append(bytes(f))
+        self.frames: List[bytes] = out
+        self.fps: float = float(fps)
+        self.width: int = int(width)
+        self.height: int = int(height)
+
+    def to_payload(self) -> dict:
+        return {
+            "kind": self.kind,
+            "n_frames": len(self.frames),
+            "fps": self.fps,
+            "width": self.width,
+            "height": self.height,
+            "n_bytes": sum(len(f) for f in self.frames),
+        }
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return (
+            f"VideoAttachment(frames={len(self.frames)}, "
+            f"{self.width}x{self.height}@{self.fps:g}fps)"
+        )
+
+
 # --------------------------------------------------------------------------- #
 # Legacy factory routing — used by ``Attachment.__new__`` when the bare
 # base class is invoked. Preserves the old ``Attachment(content, kind=...)``
@@ -240,19 +320,21 @@ def _attachment_factory(
     - ``Attachment(str, kind="text")`` → :class:`TextAttachment` (explicit)
     - ``Attachment(bytes, kind="audio")`` → :class:`AudioAttachment` (explicit)
 
-    The legacy ``kind="video"`` constructor path is removed — there is
-    no ``VideoAttachment`` subclass. Callers wanting video frames sample
-    themselves (typically via ``wdnav.VideoCapture.read0()``) and pass
-    the list as ``ImageAttachment(frames)``.
+    The legacy ``kind="video"`` constructor path is removed — that path used
+    to sample 5 frames from a video file with cv2. Sample the video
+    yourself (typically via ``wdnav.VideoCapture.read0()``) and pass the
+    frames as ``ImageAttachment(frames)``; to carry a **rendered** frame
+    sequence use ``VideoAttachment(frames)`` (each frame = one JPEG).
     """
     # Reject the deprecated video path with an informative error so the
     # caller can migrate cleanly instead of silently dropping frames.
     if kind == "video":
         raise TypeError(
-            "Attachment(kind='video') is no longer supported — there is no "
-            "VideoAttachment subclass. Sample the video yourself "
-            "(e.g. via wdnav.VideoCapture.read0()) and pass the frames "
-            "as ImageAttachment(frames)."
+            "Attachment(kind='video') is no longer supported — that path "
+            "sampled frames from a video file. Sample it yourself "
+            "(e.g. via wdnav.VideoCapture.read0()) and pass the frames as "
+            "ImageAttachment(frames); to carry a rendered frame sequence use "
+            "VideoAttachment(frames) (each frame = one JPEG)."
         )
 
     try:
@@ -286,8 +368,9 @@ def _attachment_factory(
         if kind not in (None, "text"):
             raise TypeError(
                 f"Attachment(str, kind={kind!r}): only kind='text' is "
-                f"supported (no VideoAttachment subclass); pass an "
-                f"ImageAttachment(frames) for video inputs."
+                f"supported; pass an ImageAttachment(frames) for video "
+                f"inputs, or VideoAttachment(frames) for a rendered frame "
+                f"sequence."
             )
         return TextAttachment(content)
 
@@ -303,4 +386,5 @@ __all__ = [
     "TextAttachment",
     "ImageAttachment",
     "AudioAttachment",
+    "VideoAttachment",
 ]

@@ -1,0 +1,1436 @@
+"""LiteAvatar 形象渲染器 —— 零 torch 依赖。
+
+这一段代码原本住在数字人卡片的 ``engine_main.py``（跑在带 torch 的独立
+venv 子进程里）。现在它搬进了 SDK：算力 worker 直接跑它。
+
+**去 torch 化**做了什么
+======================
+
+原实现有两个 TorchScript 网络：
+
+* ``net_encode.pt`` —— 参考帧编码器 → 换成
+  :class:`wdnai.avatar.encoder.RefFrameEncoder`（numpy / OpenCV 等价实现，
+  权重来自 ``net_encode.npz``）。
+* ``net_decode.pt`` 里的 ``bs_proj`` —— AdaIN 调制投影 → 换成
+  :class:`wdnai.avatar.bs_proj.BsProj`（numpy 等价实现，权重来自
+  ``bs_proj.npz``）。
+
+decoder 本体早就在 NPU 上（``net_decode.rknn``），没动过。
+
+等效性在 119 构建机上实测过（torch vs numpy，150 张真实参考帧 ×
+256/384/512 三档）：最大绝对差 < 1e-5，余弦相似度 1.00000000。
+
+渲染分辨率
+==========
+
+原版固定 384×384 —— **这是模型的原生分辨率**。256 档会把模型推出训练
+分布（嘴角黑斑、唇周黄绿晕）；512 档慢 3.5× 且只略好。
+
+合成后端
+==========
+
+``gpu``（默认）—— wdnav 的**离屏** OpenGL 合成器：嘴部当纹理**缩放贴图**
+进 face_box 矩形（16 抽头 Catmull-Rom 重建滤波），贴图第 4 通道当 alpha
+做羽化叠加，一步做完，**不需要显示框架**。
+``cpu`` —— ``cv2.resize``（双线性）+ numpy 加权混合。
+
+用 ``WDNAI_AVATAR_COMPOSITE`` 切换（``gpu`` / ``cpu``）。GPU 路径建不起来
+直接抛异常 —— **没有 CPU 兜底**。
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from queue import Queue
+from typing import Any, List, Optional
+
+import numpy as np
+
+from .bs_proj import BsProj
+from .encoder import RefFrameEncoder
+
+#: 渲染器缓存上限（个数）。可用 ``WDNAI_AVATAR_RENDER_CACHE`` 调。
+RENDER_CACHE_SIZE = max(1, int(os.environ.get("WDNAI_AVATAR_RENDER_CACHE") or 2))
+
+#: 按形象目录缓存的渲染器（LRU）。渲染器比较占内存（参考帧隐特征 + 背景帧），
+#: 所以只留最近几个。
+_RENDERERS: "OrderedDict[str, Any]" = OrderedDict()
+
+
+def log(msg: str) -> None:
+    """往 stderr 写一行日志（worker 的 stdout 是 RPC 协议通道，不能占用）。"""
+    sys.stderr.write("[avatar.renderer] {}\n".format(msg))
+    sys.stderr.flush()
+
+
+def close_all_renderers() -> None:
+    """释放所有缓存的渲染器（进程退出时调用）。"""
+    for key, r in list(_RENDERERS.items()):
+        try:
+            r.close()
+        except Exception:  # noqa: BLE001 —— 清理路径尽力而为
+            pass
+        _RENDERERS.pop(key, None)
+
+
+#: **中性基准缓存的实现版本标记**。
+#:
+#: 中性基准是用参考帧的隐特征解出来的，而隐特征来自参考帧编码器 ——
+#: 换实现（TorchScript → numpy）后同样的输入会解出略微不同的图。
+#: 缓存目录名里带上这个标记，两份缓存就不会互相覆盖，也不会混用。
+IMPL_VERSION = "np1"
+
+#: 参与渲染的背景帧 / 参考帧数量（原版 ``bg_frame_cnt=150`` 写死）
+BG_FRAME_COUNT = 150
+
+#: 渲染流水线里 **CPU 后处理线程**与 NPU 解码之间的缓冲深度（帧）。
+#:
+#: 深度 2 = 后处理线程手里最多有 2 帧待做。够深就不会让解码线程空等，
+#: 又够浅 —— 帧能**尽快**落盘（调用方在渲染过程中轮询这个目录）。
+#: 每帧 1920×890×3 ≈ 5 MB，深度 2 就是 10 MB。
+POST_QUEUE_DEPTH = max(1, int(os.environ.get("WDNAI_AVATAR_POST_QUEUE") or 2))
+
+#: **嘴部蒙版**（只贴"真的动了"的嘴部，其余保留背景原图）。
+#:
+#: 差分的基准是**中性解码图**，不是参考帧原图：
+#: ``|dec(当前参数) − dec(中性参数)|``。
+#:
+#: 为什么
+#: ======
+#:
+#: decoder 是**重绘**模型 —— 它输出的脸跟原图就有明显差异（嘴部 MAE 14 灰阶、
+#: PSNR 21.8 dB，牙齿画不出来），而且这份"重绘误差"**跟嘴型参数无关**。
+#: 同一个隐特征，中性参数和当前参数各解一次，误差在两张图里共有，相减即抵消
+#: —— 剩下的只有"嘴型变化"。
+#:
+#: 用参考帧当基准就不行：那是"重绘误差 + 嘴型变化"的和，**分不开**，
+#: 于是重绘走样（脸缘硬边、唇周奶白晕）被一起贴回去。
+#:
+#: 三个步骤
+#: =======
+#:
+#: 1. **预低通**（``PREBLUR``）：差分图先做一次大核高斯（21×21 / σ=7）。
+#: 2. **阈值**（``DIFF_LO`` / ``_HI``）：候选区域 = ``lp > LO``（6 / 24）。
+#: 3. **开运算**（``BLOB_OPEN``，9×9）：去掉零碎的细结构，只留嘴部那块。
+#:
+#: 实测（真实生产参数，4 个形象 × 8 帧，成片 vs 背景）：
+#:
+#: ==================  ==========  ==========  ==========
+#: 方案                 嘴部保真    奶白晕染    脸污染
+#: ==================  ==========  ==========  ==========
+#: 整张脸贴回（老行为）      7.04       8.30       0.78
+#: 重绘误差当蒙版            5.58       8.29       0.44
+#: **嘴型运动当蒙版**       **5.51**   **0.00**   **0.00**
+#: ==================  ==========  ==========  ==========
+#:
+#: ⚠️ 这些值在**渲染器构造时**读（不是 import 时）—— 引擎是常驻进程，
+#: 要能按实例改开关做 A/B。环境变量：
+#: ``WDNAI_AVATAR_MOUTH_MASK``（0 = 关，整张脸贴回，老行为）、
+#: ``WDNAI_AVATAR_MOUTH_MODE``（``blob`` / ``lp`` / ``thr``）、
+#: ``WDNAI_AVATAR_MOUTH_PREBLUR`` / ``_PREBLUR_SIGMA``（预低通 21 / 7）、
+#: ``WDNAI_AVATAR_MOUTH_DIFF_LO`` / ``_HI``（阈值 6 / 24）、
+#: ``WDNAI_AVATAR_MOUTH_BLOB_OPEN``（开运算核 9）、
+#: ``WDNAI_AVATAR_MOUTH_BLUR`` / ``_SIGMA``（蒙版羽化 21 / 6）。
+MOUTH_MODE_DEFAULT = "blob"
+MOUTH_PREBLUR_DEFAULT = 21
+MOUTH_PREBLUR_SIGMA_DEFAULT = 7.0
+MOUTH_DIFF_LO_DEFAULT = 6
+MOUTH_DIFF_HI_DEFAULT = 24
+MOUTH_BLOB_OPEN_DEFAULT = 9
+MOUTH_MASK_BLUR_DEFAULT = 21
+MOUTH_MASK_SIGMA_DEFAULT = 6.0
+
+#: **嘴部 ROI** —— 贴图蒙版的**硬约束**（只许在嘴部区域里替换像素）。
+#:
+#: 背景
+#: =====
+#:
+#: 嘴部蒙版的信号是「|生成图 − 中性图|」。但嘴型参数经 AdaIN 调制后
+#: **整张脸都跟着变**：实测下颌带的有符号差分是**净变亮**（正 3756 像素 /
+#: 负 151，最亮 +192），下颌那条高对比轮廓被重画了一遍。于是差分在下颌
+#: 也有很强响应，再经低通 + 形态学闭运算，下颌弧就和下唇**连成一片**，
+#: 蒙版把**整张下半张脸**圈了进去。
+#:
+#: 而官方 ``ref_frames/`` 是**另一段视频**（同一个人、张着嘴说话的版本），
+#: 和 ``bg_video.mp4``（闭嘴的版本）**不是同一次拍摄** —— 实测同号脸块
+#: 残差 MAE 7.2，而能在 bg 全体帧里找到的**最优匹配**也只有 6.4
+#: （同源重裁是 0.45，JPEG 噪声级）。它那个版本的下颌带一圈**硬亮边**，
+#: 贴过去就是用户报的「**下巴发白**」——下颌上一道奶白色的亮痕。
+#:
+#: 实测（真实生产参数，下颌带 = face_box 下缘 25%）：
+#:
+#: ==============  ==================
+#: 蒙版            下颌带 vs 背景亮度
+#: ==============  ==================
+#: 旧（不钳 ROI）      **+11 ~ +13.6**
+#: **钳 ROI**           **+0.0**
+#: ==============  ==================
+#:
+#: ROI 怎么来
+#: ==========
+#:
+#: 用「|官方 ref − 同源 bg 裁剪|」—— 两张都是**真照片**、几何对齐，
+#: 差异最大的地方就是嘴（官方 ref 张嘴、bg 闭嘴）；**没有 decoder 的
+#: 重绘误差**，所以下颌不会出现假响应。跨帧平均 → 低通 → 阈值 → 取
+#: **离嘴部先验最近**的连通块 = 嘴，膨胀后当蒙版的硬约束。
+#:
+#: 环境变量：``WDNAI_AVATAR_MOUTH_ROI``（0 = 关，回到旧行为）。
+MOUTH_ROI_DEFAULT = 1
+#: 信号阈值（灰阶）
+MOUTH_ROI_DIFF_T = 30
+#: 膨胀核（把嘴部块往外放一点，容得下嘴唇的活动范围）
+MOUTH_ROI_DILATE = 9
+#: 嘴部先验（canvas 相对坐标）—— 18 个官方形象实测：嘴部中心 x 0.50 / y 0.54
+MOUTH_ROI_PRIOR_X = 0.50
+MOUTH_ROI_PRIOR_Y = 0.54
+#: 候选块的**先验带**（质心必须落在里面）——
+#: 嘴在脸框的中上部，下颌/脖子/背景那些大块的质心都在 0.72 以下。
+MOUTH_ROI_BAND_X0 = 0.25
+MOUTH_ROI_BAND_X1 = 0.85
+MOUTH_ROI_BAND_Y0 = 0.30
+MOUTH_ROI_BAND_Y1 = 0.72
+#: 候选块的最小面积（太小的是零碎噪声）
+MOUTH_ROI_MIN_AREA = 400
+#: 兜底矩形（信号算不出嘴时用）—— 与先验带一致
+MOUTH_ROI_FALLBACK = (MOUTH_ROI_BAND_X0, MOUTH_ROI_BAND_X1,
+                      MOUTH_ROI_BAND_Y0, MOUTH_ROI_BAND_Y1)
+#: 蒙版里小于这个面积（canvas 像素）的连通块直接丢掉 ——
+#: 耳朵/鼻孔那种零碎响应贴回画面就是一个小方块。
+MOUTH_MIN_AREA_DEFAULT = 400
+
+#: **照片色彩校正**（把 decoder 重绘的「渲染风格」换回实拍的观感）。
+#:
+#: 为什么要校正
+#: ============
+#:
+#: decoder 是**重绘**模型，不是"在原图上改几个像素"。它重绘出来的嘴唇
+#: 和实拍差得很远（把嘴部原分辨率放大看）：
+#:
+#: * 下唇被画成**一排高亮的竖条** —— 像一排假牙，实拍那里只是柔和的唇纹；
+#: * 唇色被渲染得又红又"平"，像涂了口红；
+#: * 上唇中间有一块硬边高光块。
+#:
+#: 嘴部蒙版（|生成图 − 中性图|）只圈出"嘴型动过"的地方，而这些走样
+#: 恰好都落在**被替换掉的嘴唇区域**里 —— 所以最终成片的嘴唇就是模型
+#: 画的那副样子。**这就是用户看到的"嘴唇伪影"。**
+#:
+#: ⚠️ 这是**模型自身的产物**，不是量化误差也不是贴图算法问题：119 上
+#: 用原始 TorchScript 模型（未量化）跑同一批参数，384 档的嘴部一样有
+#: 假牙竖条和涂抹感。
+#:
+#: 怎么校正
+#: ==========
+#:
+#: 实拍参考帧 ``ref`` 和模型中性重绘 ``neu`` 是**同一帧、同一个隐特征**
+#: 的两种渲染（后者是模型的"画法"）。两者的比值就是"模型风格 → 实拍风格"
+#: 的**增益图**：
+#:
+#:     gain = ref / neu          （逐通道，对数域做高斯平滑）
+#:     校正后 = 生成图 × gain
+#:
+#: 用生成图乘同一张增益图，等于把模型的画法替换成实拍的画法，而**嘴型
+#: 形状保留**（增益图是静态的，跟嘴型参数无关）。
+#:
+#: 实测（显示尺度下的嘴部高频能量，越低越不"碎"）：
+#:
+#: =====================  =========
+#: 方案                    能量
+#: =====================  =========
+#: 原样贴回                  152.5
+#: 只关着色器增强             139.8
+#: **增益校正**             **129.0**
+#: 加法残差（ref − neu）      198.5
+#: =====================  =========
+#:
+#: 增益图在**半分辨率**上算（192×192），逐帧双线性放大 —— 质量与全分辨率
+#: 基本一致（129.2 vs 129.0），但每帧只要 ~0.7 ms。
+#:
+#: 环境变量：``WDNAI_AVATAR_COLOR_CORR``（0 = 关）、
+#: ``WDNAI_AVATAR_COLOR_CORR_LO`` / ``_HI``（增益钳位 0.55 / 1.8）。
+COLOR_CORR_DEFAULT = 1
+COLOR_CORR_GAIN_LO_DEFAULT = 0.55
+COLOR_CORR_GAIN_HI_DEFAULT = 1.8
+
+#: **背景墙缝修补** —— 去掉背景视频里那条细竖线。
+#:
+#: 现象
+#: ====
+#:
+#: 官方素材（``bg_video.mp4``）的墙面上有一道**细竖缝**，就在人像头发右边
+#: 一二十像素的地方。网页上很显眼（用户报"图像右侧、头发边上有一条竖线"）。
+#:
+#: ⚠️ **素材本身就有**：从 ModelScope 画廊下的官方 zip 解出来的
+#: ``bg_video.mp4`` 和本地文件 **md5 完全一致** —— 所以换素材、修素材都
+#: 绕不过去，只能在渲染时修。
+#:
+#: 怎么找
+#: ======
+#:
+#: 逐列取**整列灰度的中位数**（人物只占一部分行，中位数天然落在背景上），
+#: 得到一条"墙面色剖面"。竖缝在剖面上是一个**孤立凹陷**：
+#:
+#:     dip[x] = (m[x-2] + m[x+2]) / 2 − m[x]      越大越像缝
+#:     sym[x] = |m[x-2] − m[x+2]|                  真实物体边缘这里很大
+#:
+#: ``sym`` 是关键：墙缝两侧是同一面墙（左右几乎一样），而头发边缘、白布
+#: 边缘这些**真实轮廓**两侧差得很多，不会被误判。
+#:
+#: 怎么修
+#: ======
+#:
+#: 只改**同时满足**下面三条的像素：
+#:
+#: 1. 比两侧插值暗 ≥ 1.5 级（确实是一条暗线）；
+#: 2. 两侧亮度差 ≤ 6 级（局部水平方向是平滑的，不是真实轮廓）；
+#: 3. 本身是**亮且低饱和**的（墙面 / 白布）—— 头发、皮肤一律不碰。
+#:
+#: 实测：P12On91c 每帧只改 ~560 个像素（整帧 144 万），头发一根没动。
+#:
+#: 环境变量：``WDNAI_AVATAR_BG_SEAM_FIX``（0 = 关）。
+BG_SEAM_FIX_DEFAULT = 1
+#: 判定竖缝的凹陷阈值（中位数剖面上的级差）。
+BG_SEAM_DIP_THRESH = 4.0
+#: 判定竖缝的对称性阈值（两侧级差上限）。
+BG_SEAM_SYM_THRESH = 6.0
+#: 竖缝所在列的「墙面占比」下限（低饱和 + 高亮度）。
+BG_SEAM_MIN_WALL = 0.10
+#: 修补时的门限：比插值暗多少才算暗线、两侧允许差多少、墙面像素的饱和度
+#: 与亮度门限。
+#:
+#: ⚠️ ``MAX_DIP`` 是**安全阀**：墙缝的凹陷只有 4~12 级，而发梢边缘那种
+#: 「半个亮像素挨着暗头发」能到 100+ 级 —— 那是真实轮廓，不该修。
+BG_SEAM_REPAIR_MIN_DIP = 1.5
+BG_SEAM_REPAIR_MAX_DIP = 40.0
+BG_SEAM_REPAIR_MAX_SIDE_DIFF = 6.0
+BG_SEAM_REPAIR_MAX_SAT = 32
+BG_SEAM_REPAIR_MIN_VAL = 110
+
+
+def _detect_bg_seams(frames, cv2, np):
+    """在背景帧里找「墙面细竖缝」所在的列。
+
+    返回 ``[(x0, x1), ...]``（x0..x1 是同一条缝的列范围）。
+
+    判据见 ``BG_SEAM_DIP_THRESH`` 上面那段说明：整列灰度中位数剖面上的
+    **孤立凹陷**（``dip`` 大）且**两侧对称**（``sym`` 小）。
+    """
+    if not frames:
+        return []
+    # 隔帧取样 + 隔行取样：人物只占一部分行，整列中位数落在背景上；
+    # 隔行不影响中位数，却把检测的运算量压到 1/4。
+    sample = frames[::max(1, len(frames) // 15)]
+    dips, syms, walls = [], [], []
+    for im in sample:
+        g = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY).astype(np.float32)[::4]
+        hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)[::4]
+        wall = ((hsv[:, :, 1] < BG_SEAM_REPAIR_MAX_SAT)
+                & (hsv[:, :, 2] > BG_SEAM_REPAIR_MIN_VAL))
+        m = np.median(g, axis=0)
+        nb = (np.roll(m, 2) + np.roll(m, -2)) * 0.5
+        nb[:2] = nb[2:4]
+        nb[-2:] = nb[-4:-2]
+        dips.append(nb - m)
+        syms.append(np.abs(np.roll(m, 2) - np.roll(m, -2)))
+        walls.append(wall.mean(axis=0))
+    dip = np.median(np.array(dips), axis=0)
+    sym = np.median(np.array(syms), axis=0)
+    wal = np.median(np.array(walls), axis=0)
+    hits = [x for x in range(3, len(dip) - 3)
+            if dip[x] >= BG_SEAM_DIP_THRESH
+            and sym[x] <= BG_SEAM_SYM_THRESH
+            and wal[x] >= BG_SEAM_MIN_WALL]
+    groups = []
+    for x in hits:
+        if groups and x - groups[-1][-1] <= 2:
+            groups[-1].append(x)
+        else:
+            groups.append([x])
+    return [(g[0], g[-1]) for g in groups]
+
+
+def _repair_bg_seams(frames, groups, cv2, np):
+    """把背景帧里缝上的暗像素换成两侧插值（见 ``BG_SEAM_FIX_DEFAULT``）。
+
+    * **就地改** —— 150 帧背景各 4.3 MB，复制一份就是 +648 MB 峰值。板子
+      只有 8 GB 内存（引擎本身常驻就 ~3.9 GB），不能再多占这一份。
+    * 只在**缝所在的那几列**上算 —— 整幅做 HSV 转换要 150 × 4 ms，
+      裁成 5 列宽的窄条就几乎不花钱了。
+    """
+    if not groups:
+        return frames
+    for im in frames:
+        for x0, x1 in groups:
+            cols = list(range(x0, x1 + 1))
+            # left/right/cur 都是拷贝 —— 后面写回 im 不会影响这里的取值
+            left = im[:, [c - 2 for c in cols]].astype(np.float32)
+            right = im[:, [c + 2 for c in cols]].astype(np.float32)
+            interp = (left + right) * 0.5
+            cur = im[:, cols].astype(np.float32)
+            dip = interp - cur
+            # 墙面判定只在这几列上做（窄条 HSV）
+            strip = im[:, x0 - 2:x1 + 3]
+            hsv = cv2.cvtColor(strip, cv2.COLOR_BGR2HSV)
+            wall = ((hsv[:, :, 1] < BG_SEAM_REPAIR_MAX_SAT)
+                    & (hsv[:, :, 2] > BG_SEAM_REPAIR_MIN_VAL))[:, 2:-2]
+            ok = ((dip >= BG_SEAM_REPAIR_MIN_DIP)
+                  & (dip <= BG_SEAM_REPAIR_MAX_DIP)
+                  & (np.abs(left - right) <= BG_SEAM_REPAIR_MAX_SIDE_DIFF)
+                  & wall[:, :, None]).all(axis=2)
+            if not ok.any():
+                continue
+            newcols = np.where(ok[:, :, None], interp, cur).astype(np.uint8)
+            for k, c in enumerate(cols):
+                im[:, c] = newcols[:, k]
+    return frames
+
+
+def _cache_root() -> Path:
+    """**运行时缓存**的根目录 —— 不放模型目录里。
+
+    为什么
+    ======
+
+    模型目录（``~/models/Lite-Avatar/``）是**素材**：官方发布内容，带
+    SHA256 校验清单，可能被重新下载覆盖。运行时产物（中性解码基准缓存
+    之类）往里写会带来三个问题：
+
+    * 素材目录被运行时污染 —— "哪些是素材、哪些是产物" 分不清；
+    * 清单校验会因为缓存文件对不上（或者清单里根本没有它们）；
+    * 换模型目录 / 重新部署时，得手工分辨哪些能删。
+
+    所以按 XDG 惯例放 ``~/.cache/lite-avatar/``（``XDG_CACHE_HOME``
+    优先），可用 ``WDNAI_AVATAR_CACHE_DIR`` 覆盖。
+    """
+    override = (os.environ.get("WDNAI_AVATAR_CACHE_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return base / "lite-avatar"
+
+
+
+
+class Renderer:
+    """LiteAvatar 的 2D 形象渲染器。
+
+    两个网络（**都不再依赖 torch**）：
+
+    * 参考帧编码器 —— 参考帧 → 隐特征（金字塔），numpy / OpenCV 实现
+      （``net_encode.npz``）；
+    * decoder —— (隐特征, 32 维嘴型参数) → 嘴部图像，**跑在 NPU 上**
+      （``net_decode.rknn``）。
+
+    嘴部图像再按 ``face_box.txt`` 给的框贴回背景帧（羽化蒙版）。
+
+    渲染分辨率
+    ==========
+
+    原版固定 384×384 —— **这是模型的原生分辨率**（原仓库 ``lite_avatar.py``
+    把参考帧 resize 到 384×384 再进 encoder，decoder 输出也是 384×384）。
+
+    现在默认 384×384（``WDNAI_AVATAR_RENDER_SIZE`` 可调）。
+
+    ⚠️ **跑 256 会把模型推出训练分布** —— 实测（同参数、同形象、119 原始
+    PyTorch 模型与板端 NPU 两侧一致）：256² 下 decoder 画出来的脸是油画质感，
+    **嘴角有黑斑、唇周有黄绿色晕**（用户说的"嘴巴周围花屏"）；384² 下这两样
+    明显消失、唇线更锐。
+
+    ⚠️ 384 不是"视觉几乎无差别" —— 之前"256 视觉几乎无差别"的结论是错的。
+    同帧同参数 256→384 对照，牙齿区 lapvar 13.6 → 16.9，白牙清晰可辨。
+
+    ⚠️ 但 **decoder 的 RKNN 形状是固化的**（``net_decode.onnx``：
+    input [1,64,32,32] / skip [1,32,64,64] / skip2 [1,16,128,128] /
+    skip3 [1,3,256,256] → output [1,3,256,256]），要上 384 必须在 119 上
+    重建 18 个 ``net_decode.rknn``。encoder 本身支持任意分辨率，不是瓶颈。
+
+    合成后端
+    ==========
+
+    嘴部贴回背景这一步可以走两条路：
+
+    * ``gpu``（默认）—— wdnav 的**离屏** OpenGL 合成器：256×256 的嘴部当
+      纹理**缩放贴图**进 face_box 矩形（16 抽头 Catmull-Rom 重建滤波），
+      贴图第 4 通道当 alpha 做羽化叠加，一步做完。**不需要显示框架**
+      （无 X11 / 无 Wayland / 无窗口系统）。
+    * ``cpu`` —— 原来的 ``cv2.resize``（双线性）+ numpy 加权混合。
+
+    用 ``WDNAI_AVATAR_COMPOSITE`` 切换（``gpu`` / ``cpu``）。GPU 路径建不
+    起来直接抛异常 —— **没有 CPU 兜底**。
+
+    decoder 跑在哪
+    =============
+
+    decoder（``net_decode``）占了整条管线的 **89%**，而且是访存密集型的小算子
+    串 —— CPU 上只跑得出峰值的 3%，正好是 NPU 的强项。decoder 现在**只有 NPU
+    这一条路**：形象目录里的 ``net_decode.rknn``（RKNN2，RK3588 内置 NPU）。
+
+    ================  ==========  ==========
+    后端              单帧耗时    相对 CPU
+    ================  ==========  ==========
+    CPU (TorchScript)  ~95 ms     1×
+    NPU (RKNN2 W8A8)  ~28 ms     **3.4×**
+    ================  ==========  ==========
+
+    NPU 模型的量化精度是 cos=0.99985 / PSNR=45 dB（相对 fp32），肉眼无差。
+
+    ⚠️ **没有 CPU 兜底**：
+      * 形象目录里没有 ``net_decode.rknn`` → 直接报错，不偷偷换成 CPU；
+      * NPU 加载失败 / 推理失败 → 直接抛异常，整段作业失败。
+
+    ``bs_proj``（32 维嘴型参数 → 256 维 AdaIN gamma/beta，0.07 MFLOP）
+    在 CPU 上算 —— 用 numpy 实现（``bs_proj.npz``）。
+    decoder 本体 100% 在 NPU 上跑。
+    """
+
+    def __init__(self, avatar_dir: Path, size: int = 0,
+                 on_progress: Optional[Any] = None) -> None:
+        import cv2
+        import numpy as np
+
+        self.cv2 = cv2
+        self.np = np
+        #: 进度回调 ``callable(dict)`` —— 渲染时每几帧调一次。
+        #: 原实现在引擎进程里往 stdout 写 JSON 行；搬进 SDK 后改成回调
+        #: （worker 的 stdout 是 RPC 协议通道，不能占用）。
+        self.on_progress = on_progress
+        self.avatar_dir = avatar_dir
+        # **渲染分辨率** —— decoder 出图多大。
+        #
+        # encoder / decoder 都是全卷积的，换分辨率**不用改模型**，只是隐特征的
+        # 空间尺寸变了（256→32²、384→48²、512→64²），所以 RKNN 要按对应
+        # shape 重建（见 ``_load_npu`` 的模型文件名规则）。
+        #
+        # 默认 **256**：稳态渲染 8.2s/171 帧。384 档嘴部锐度 +14%、512 档
+        # +49~79%，但渲染要 14.9s / 28.5s —— 收益不抵等待，先跑 256。
+        #
+        # ⚠️ 形象目录里必须有**对应档位**的模型文件
+        # （``net_decode.rknn`` / ``net_decode_384.rknn`` / ``net_decode_512.rknn``）。
+        # ⚠️ **384 是模型的原生分辨率**（原仓库 LiteAvatar 的
+        # ``lite_avatar.py`` 把参考帧 resize 到 384×384 再进 encoder，
+        # decoder 输出也是 384×384）。
+        #
+        # 跑 256 会把模型推出训练分布：输出的脸变成油画质感，**嘴角出现
+        # 黑斑、唇周出现黄绿色晕**（用户说的"嘴巴周围花屏"）。实测
+        # 同一批参数、同一张脸：384 档嘴角干净、唇线锐利；256 档两边都有。
+        #
+        # 代价：decoder 慢 ~1.8 倍（256 → 384）。app 里的「15 fps 更快」
+        # 档位下，384@15fps 与 256@30fps 的渲染耗时基本持平。
+        self.size = int(size or os.environ.get("WDNAI_AVATAR_RENDER_SIZE") or 384)
+
+        #: 参考帧编码器 —— ``net_encode.pt`` 的 numpy 等价实现
+        #: （权重在 ``net_encode.npz``）。**零 torch**。
+        self.encoder = RefFrameEncoder.from_npz(avatar_dir / "net_encode.npz")
+        #: AdaIN 调制信号的投影（32 维嘴型参数 → 256 维 gamma/beta）。
+        #: 只取这一个子模块 —— decoder 本体不用 CPU 算。
+        #: 同样是 numpy 等价实现（权重在 ``bs_proj.npz``）。
+        self.bs_proj = BsProj.from_npz(avatar_dir / "bs_proj.npz")
+        self.neutral = np.load(str(avatar_dir / "neutral_pose.npy")).astype(np.float32)
+
+        #: 帧输出目录（``render()`` 调用时设置）—— ``_write_frame`` 用它落盘。
+        self._out_dir: Optional[Path] = None
+
+        # 背景视频帧
+        self.bg_frames: list = []
+        cap = cv2.VideoCapture(str(avatar_dir / "bg_video.mp4"))
+        while True:
+            ret, img = cap.read()
+            if not ret:
+                break
+            self.bg_frames.append(img)
+        cap.release()
+        if not self.bg_frames:
+            raise RuntimeError("背景视频没有读到帧: {}".format(avatar_dir / "bg_video.mp4"))
+        # 原版把 bg_frame_cnt 写死成 150（``load_data_sync(..., bg_frame_cnt=150)``），
+        # 并且只加载前 150 个参考帧。20250612 那批形象的 bg_video.mp4 / ref_frames
+        # 是 300 帧 —— 这里跟原版一样截到 150，渲染耗时和内存才跟其它形象一致。
+        self.bg_count = min(BG_FRAME_COUNT, len(self.bg_frames))
+        self.bg_frames = self.bg_frames[:self.bg_count]
+        #: 输出帧的尺寸（背景帧的尺寸，1920×890）—— 调用方要拿它填
+        #: VideoAttachment 的 width/height。
+        self.frame_height = int(self.bg_frames[0].shape[0])
+        self.frame_width = int(self.bg_frames[0].shape[1])
+
+        # **墙缝修补** —— 官方素材的墙面上有一道细竖缝，正好在人像头发右边
+        # （用户报的"图像右侧、头发边上有一条竖线"）。素材 md5 跟画廊官方包
+        # 一致，换素材绕不过去，只能在这里修。
+        #
+        # 只动「亮且低饱和」（墙面/白布）里「比两侧插值暗、且两侧本身接近」
+        # 的像素 —— 头发、皮肤、真实物体轮廓一律不碰。
+        self.bg_seam_fix = (os.environ.get("WDNAI_AVATAR_BG_SEAM_FIX")
+                            or str(BG_SEAM_FIX_DEFAULT)).strip() != "0"
+        if self.bg_seam_fix:
+            seams = _detect_bg_seams(self.bg_frames, cv2, np)
+            if seams:
+                self.bg_frames = _repair_bg_seams(self.bg_frames, seams, cv2, np)
+                log("背景墙缝修补：{} 条竖缝 {}".format(
+                    len(seams),
+                    " ".join("x{}-{}".format(a, b) for a, b in seams)))
+
+        # 嘴部区域 + 羽化蒙版
+        y1, y2, x1, x2 = (int(v) for v in
+                          (avatar_dir / "face_box.txt").read_text().split())
+        self.y1, self.y2, self.x1, self.x2 = y1, y2, x1, x2
+        mask = (np.ones((y2 - y1, x2 - x1, 3)) * 255).astype(np.uint8)
+        mask[10:-10, 10:-10, :] *= 0
+        mask = cv2.GaussianBlur(mask, (21, 21), 15)
+        self.merge_mask = mask.astype(np.float32) / 255.0
+
+        # 合成后端：``gpu`` = wdnav 离屏 OpenGL（缩放贴图 + 羽化叠加），
+        # ``cpu`` = cv2.resize + numpy 加权混合。
+        #
+        # ⚠️ GPU 路径建不起来就抛异常 —— **没有 CPU 兜底**。
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from .composite import build_compositor       # noqa: PLC0415
+
+        self.compositor = build_compositor(
+            self.x2 - self.x1, self.y2 - self.y1,
+            src_size=self.size, merge_mask=self.merge_mask)
+
+        # 嘴部蒙版的参数（**构造时**读环境变量 —— 引擎常驻，要能按实例切）。
+        self.mouth_mask = (os.environ.get("WDNAI_AVATAR_MOUTH_MASK") or "1").strip() != "0"
+        self.mouth_mode = (os.environ.get("WDNAI_AVATAR_MOUTH_MODE")
+                           or MOUTH_MODE_DEFAULT).strip().lower()
+        if self.mouth_mode not in ("blob", "lp", "thr"):
+            raise ValueError(
+                "WDNAI_AVATAR_MOUTH_MODE 只支持 'blob' / 'lp' / 'thr'，当前是 {!r}".format(
+                    self.mouth_mode))
+        self.mouth_preblur = int(os.environ.get("WDNAI_AVATAR_MOUTH_PREBLUR")
+                                or MOUTH_PREBLUR_DEFAULT)
+        self.mouth_preblur_sigma = float(
+            os.environ.get("WDNAI_AVATAR_MOUTH_PREBLUR_SIGMA")
+            or MOUTH_PREBLUR_SIGMA_DEFAULT)
+        self.mouth_diff_lo = int(os.environ.get("WDNAI_AVATAR_MOUTH_DIFF_LO")
+                                 or MOUTH_DIFF_LO_DEFAULT)
+        self.mouth_diff_hi = int(os.environ.get("WDNAI_AVATAR_MOUTH_DIFF_HI")
+                                 or MOUTH_DIFF_HI_DEFAULT)
+        self.mouth_blob_open = int(os.environ.get("WDNAI_AVATAR_MOUTH_BLOB_OPEN")
+                                   or MOUTH_BLOB_OPEN_DEFAULT)
+        self.mouth_blur = int(os.environ.get("WDNAI_AVATAR_MOUTH_BLUR")
+                              or MOUTH_MASK_BLUR_DEFAULT)
+        self.mouth_sigma = float(os.environ.get("WDNAI_AVATAR_MOUTH_SIGMA")
+                                 or MOUTH_MASK_SIGMA_DEFAULT)
+        # 嘴部 ROI（贴图蒙版的硬约束）—— 见 ``MOUTH_ROI_DEFAULT`` 的说明。
+        self.mouth_roi_on = (os.environ.get("WDNAI_AVATAR_MOUTH_ROI")
+                             or str(MOUTH_ROI_DEFAULT)).strip() != "0"
+        self.mouth_roi_t = int(os.environ.get("WDNAI_AVATAR_MOUTH_ROI_T")
+                               or MOUTH_ROI_DIFF_T)
+        self.mouth_roi_dilate = int(os.environ.get("WDNAI_AVATAR_MOUTH_ROI_DILATE")
+                                    or MOUTH_ROI_DILATE)
+        #: 蒙版里小于这个面积的连通块直接丢掉（耳朵/鼻孔那种零碎响应）
+        self.mouth_min_area = int(os.environ.get("WDNAI_AVATAR_MOUTH_MIN_AREA")
+                                  or MOUTH_MIN_AREA_DEFAULT)
+        #: 嘴部 ROI（canvas 尺寸 uint8 0/255）—— 加载时算一次。
+        self.mouth_roi = None
+
+        # 照片色彩校正的参数（构造时读环境变量）。
+        self.color_corr = (os.environ.get("WDNAI_AVATAR_COLOR_CORR")
+                           or str(COLOR_CORR_DEFAULT)).strip() != "0"
+        self.color_corr_lo = float(os.environ.get("WDNAI_AVATAR_COLOR_CORR_LO")
+                                   or COLOR_CORR_GAIN_LO_DEFAULT)
+        self.color_corr_hi = float(os.environ.get("WDNAI_AVATAR_COLOR_CORR_HI")
+                                   or COLOR_CORR_GAIN_HI_DEFAULT)
+        self.color_corr_sigma = float(os.environ.get("WDNAI_AVATAR_COLOR_CORR_SIGMA")
+                                      or (MOUTH_PREBLUR_SIGMA_DEFAULT / 2.0))
+
+        # 参考帧 → 隐特征（一次算好，之后复用）
+        #
+        # ⚠️ **参考帧必须和背景视频同源**。官方素材包里 ref_frames/ 是**另一段
+        # 视频**按同样 face_box 裁的 —— 贴图的脸和背景的头颈对不上，边界出现
+        # 接缝亮线、脸的边缘出现双轮廓。引擎按帧号配对（ref_latents[bg_id] ↔
+        # bg 帧 bg_id），所以同源才是设计意图。
+        #
+        # ``ref_frames_bg/`` 是从 bg_video.mp4 重裁的**同源**参考帧 —— 缺失时
+        # 引擎会自己重裁一份（见 ``_gen_ref_frames_bg``）。官方 ref_frames/
+        # （另一段视频裁的，不同源）已在下载时丢弃。
+        # 实测接缝环 p99 20.7 → 8.7、max 91 → 35，脸部内部不变。
+        #
+        # ⚠️ 隐特征按 **NHWC** 存（RKNN 的 4D 输入布局）—— NPU 路径可以直接
+        # 零拷贝喂进去，每帧省掉一次 2.5 MB 的转置。
+        # 显式覆盖参考帧目录（``ref_frames`` / ``ref_frames_bg`` / 任意目录名）——
+        # A/B 对比和临时回退用。
+        #
+        # ⚠️⚠️ **优先用官方 ``ref_frames/``**，不是同源重裁的 ``ref_frames_bg/``。
+        #
+        # 为什么（实测，见 ``docs/avatar-mouth-fix``）：
+        # decoder 是 **AdaIN 调制** —— 隐特征编码的是「这张脸的静态统计量」，
+        # 嘴型参数是**相对**隐特征的调制量。所以隐特征里带的先验（嘴是张着
+        # 还是闭着）会**直接压制**嘴型参数的效果：
+        #
+        # * 官方 ``ref_frames/`` —— 上游素材包原样，参考帧里嘴是**张开/说话**的
+        #   状态 ⇒ decoder 的先验偏「张嘴」⇒ 嘴型参数一推就张得开。
+        # * ``ref_frames_bg/`` —— 从 ``bg_video.mp4`` 同帧重裁，嘴是**闭合**的
+        #   ⇒ 先验偏「闭嘴」⇒ 同样幅度的嘴型参数只能让嘴轻微变化，
+        #   实测口腔暗像素 2402~3209 vs 官方路线的 4249~4985。
+        #
+        # 同源重裁当初是为了消「脸缘接缝」（decoder 输出贴回背景时对不齐）。
+        # 但现在贴图走**嘴部蒙版**（只贴动的嘴部，保留背景清晰的脸），
+        # 接缝本来就小；而官方参考帧与 bg_video 是**同一段视频的邻近帧**
+        # （脸型/位置一致，只是表情不同），所以两者可以兼得。
+        forced = (os.environ.get("WDNAI_AVATAR_REF_DIR") or "").strip()
+        official_dir = avatar_dir / "ref_frames"
+        bg_ref_dir = avatar_dir / "ref_frames_bg"
+        ref_source = "official"
+        if forced:
+            ref_dir = avatar_dir / forced
+            ref_source = "forced:" + forced
+        elif official_dir.is_dir() and any(official_dir.glob("ref_*.jpg")):
+            ref_dir = official_dir
+        elif bg_ref_dir.is_dir() and any(bg_ref_dir.glob("ref_*.jpg")):
+            ref_dir = bg_ref_dir
+            ref_source = "bg"
+        elif (avatar_dir / "bg_video.mp4").is_file():
+            # 官方参考帧和同源重裁都没有 ⇒ 现生成一份同源的。
+            #
+            # 引擎本来就解了 bg_video.mp4（合成器要用背景帧），直接拿这些
+            # 帧裁一份就行，不用再解一遍视频。
+            #
+            # ⚠️ 这是**兜底**：同源重裁的参考帧嘴是闭合的，嘴型幅度会被压制
+            # （见上面的说明）。能拿到官方 ``ref_frames/`` 时务必用它。
+            if self._gen_ref_frames_bg(avatar_dir, bg_ref_dir):
+                ref_dir = bg_ref_dir
+                ref_source = "generated"
+        else:
+            ref_dir = official_dir
+        #: 参考帧来源 —— 参与中性基准缓存的 hash（换来源 ⇒ 缓存自动失效）。
+        self.ref_source = ref_source
+        log("参考帧来源：{}（{}）".format(ref_source, ref_dir.name))
+        ref_files = sorted(ref_dir.glob("ref_*.jpg"))[:self.bg_count]
+        if not ref_files:
+            raise RuntimeError(
+                "形象 {} 没有可用参考帧（{} 为空）—— 需要 bg_video.mp4 才能重裁同源参考帧".format(
+                    avatar_dir.name, ref_dir))
+        self.ref_latents: list = []
+        #: 参考帧的 256×256 RGB 原图（和编码器输入完全一致）——
+        #: 用来算"生成图 vs 源图"的差异图 → 嘴部蒙版（见 ``_mouth_alpha``）。
+        self.ref_src: list = []
+        t0 = time.time()
+        for path in ref_files:
+            img = cv2.cvtColor(cv2.imread(str(path))[:, :, 0:3], cv2.COLOR_BGR2RGB)
+            img = cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR)
+            self.ref_src.append(img)
+            # 参考帧编码器（numpy / OpenCV 等价实现）—— 直接吃 uint8 RGB。
+            lat = self.encoder.encode(img)
+            self.ref_latents.append(lat)
+
+        # decoder 的 NPU 后端 —— **唯一一条路**，加载失败直接抛异常。
+        #
+        # ⚠️ 放在最后加载：前面任何一步失败都不会留下悬空的 NPU 上下文
+        # （``__init__`` 抛异常时没人会来调 ``close()``）。
+        self.npu = self._load_npu(avatar_dir)
+
+        # **中性基准** —— 每个背景帧用中性嘴型解一次，缓存下来。
+        #
+        # 这是嘴部蒙版的**基准**：``|dec(当前参数) − dec(中性参数)|``
+        # 只剩下"嘴型变化"，decoder 重绘脸缘/唇周的**走样误差被抵消**
+        # （那部分误差在两张解码图里是共有的）。
+        #
+        # 代价：每个形象加载时多 150 次 NPU 推理（256 档 ~4 s、384 档 ~10 s）。
+        # → **落盘缓存**：中性解的结果只跟（形象, 分辨率, 参考帧）有关，跟
+        # 这次作业无关，所以存成 JPEG 复用（150 张 384² 的 JPEG ≈ 6 MB）。
+        # 命中缓存时加载只要 ~0.2 s，省掉 384 档那 10 秒。
+        #
+        # 常驻内存：150 张 256² RGB = 29 MB；150 张 384² RGB = 66 MB。
+        self.neu_tex: list = []
+        neu_param = self.bs_proj(self.neutral.reshape(1, -1))
+        self.neu_tex = self._load_or_build_neutral(
+            avatar_dir, neu_param, len(self.ref_latents))
+
+        # **照片色彩校正的增益图** —— 静态（每帧一张），加载时算好。
+        self.color_gain = self._build_color_gain()
+
+        # **嘴部 ROI** —— 贴图蒙版的硬约束（见 ``MOUTH_ROI_DEFAULT`` 的说明）。
+        #
+        # 必须在参考帧和背景帧都就绪之后算：它比的是「参考帧 vs 同源背景裁剪」。
+        self.mouth_roi = self._build_mouth_roi() if self.mouth_roi_on else None
+
+        log("渲染器就绪：{} 个参考帧（{}×{}），decoder=NPU，用时 {:.1f}s".format(
+            len(self.ref_latents), self.size, self.size, time.time() - t0))
+
+    def _build_mouth_roi(self):
+        """算嘴部 ROI 蒙版（canvas 尺寸 uint8 0/255）—— 没有就返回 None。
+
+        信号：``|官方 ref − 同源 bg 裁剪|`` 的跨帧平均。
+
+        两张都是**真照片**、按同一个 ``face_box`` 裁、几何对齐，差异最大的
+        地方就是嘴（官方 ref 张着嘴说话、bg 视频里嘴闭着）。关键在于
+        **没有 decoder 的重绘误差**，所以下颌那条高对比边缘不会产生假响应
+        —— 而「|生成图 − 中性图|」这个信号下颌是**净变亮**的。
+
+        跨帧平均 → 低通 → 阈值 → 连通块 → 取**离嘴部先验最近**的那块。
+        """
+        cv2 = self.cv2
+        np = self.np
+        n = len(self.ref_src)
+        size = self.size
+        if not n or not self.bg_frames:
+            return None
+
+        acc = np.zeros((size, size), np.float32)
+        used = 0
+        step = max(1, n // 30)
+        for i in range(0, n, step):
+            if i >= len(self.bg_frames):
+                break
+            crop = self.bg_frames[i][self.y1:self.y2, self.x1:self.x2]
+            if crop.size == 0:
+                continue
+            # 背景是 BGR、参考帧是 RGB → 转成同一通道序再比
+            bg = cv2.resize(crop[:, :, ::-1], (size, size), interpolation=cv2.INTER_AREA)
+            ref = self.ref_src[i]
+            acc += np.abs(ref.astype(np.int16) - bg.astype(np.int16)).max(axis=2).astype(np.float32)
+            used += 1
+        if not used:
+            return None
+        acc /= used
+
+        lp = cv2.GaussianBlur(acc, (21, 21), 6.0)
+        binary = (lp > self.mouth_roi_t).astype(np.uint8)
+        if not binary.any():
+            log("嘴部 ROI：信号太弱（max {:.1f}），退回先验矩形".format(float(lp.max())))
+            return self._mouth_roi_fallback()
+
+        ncc, lab, st, cent = cv2.connectedComponentsWithStats(binary, 8)
+        px = MOUTH_ROI_PRIOR_X * size
+        py = MOUTH_ROI_PRIOR_Y * size
+        best = None
+        for k in range(1, ncc):
+            area = int(st[k, cv2.CC_STAT_AREA])
+            if area < MOUTH_ROI_MIN_AREA:
+                continue
+            cx = cent[k][0] / size
+            cy = cent[k][1] / size
+            # 只看「先验带」里的块：嘴一定在脸框的中上部，
+            # 下颌/脖子/背景那些大块一律排除（它们的质心在 0.72 以下）。
+            if not (MOUTH_ROI_BAND_X0 <= cx <= MOUTH_ROI_BAND_X1):
+                continue
+            if not (MOUTH_ROI_BAND_Y0 <= cy <= MOUTH_ROI_BAND_Y1):
+                continue
+            # 带里可能还剩几块（例如下颌上沿的一小条）——取**质心最靠上**
+            # 的那块：嘴永远比那些东西高。
+            if best is None or cy < cent[best][1] / size:
+                best = k
+        if best is None:
+            log("嘴部 ROI：先验带里找不到像嘴的连通块，退回先验矩形")
+            return self._mouth_roi_fallback()
+
+        area = int(st[best, cv2.CC_STAT_AREA])
+        x = int(st[best, cv2.CC_STAT_LEFT])
+        y = int(st[best, cv2.CC_STAT_TOP])
+        w = int(st[best, cv2.CC_STAT_WIDTH])
+        h = int(st[best, cv2.CC_STAT_HEIGHT])
+
+        # 用**连通块本身的形状**（填实），不是它的包围盒。
+        #
+        # 包围盒是方的，右下角会带进一小块下颌 —— 正好是成片上那个
+        # 「小白三角」的来源（脸框坐标 x354..381 y209..233）。
+        # 块本身的形状是一张「嘴」，右下角自然没有那块。
+        block = (lab == best).astype(np.uint8) * 255
+        cnts, _ = cv2.findContours(block, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        roi = np.zeros((size, size), np.uint8)
+        cv2.drawContours(roi, cnts, -1, 255, thickness=cv2.FILLED)
+        if self.mouth_roi_dilate > 0:
+            k = self.mouth_roi_dilate
+            roi = cv2.dilate(roi, np.ones((k, k), np.uint8))
+        log("嘴部 ROI：块面积 {}  x {}..{}  y {}..{}  膨胀 {} → 覆盖 {:.1f}%".format(
+            area, x, x + w, y, y + h, self.mouth_roi_dilate,
+            100.0 * float((roi > 0).mean())))
+        return roi
+
+    def _mouth_roi_fallback(self):
+        """嘴部 ROI 的兜底：按先验比例画一个矩形。
+
+        18 个官方形象实测的嘴部相对范围（canvas 坐标）：
+        ``x 0.25..0.78`` / ``y 0.31..0.71``，嘴部中心 ``x 0.50`` / ``y 0.54``。
+        """
+        cv2 = self.cv2
+        np = self.np
+        size = self.size
+        x0, x1, y0, y1 = MOUTH_ROI_FALLBACK
+        roi = np.zeros((size, size), np.uint8)
+        roi[int(y0 * size):int(y1 * size), int(x0 * size):int(x1 * size)] = 255
+        if self.mouth_roi_dilate > 0:
+            k = self.mouth_roi_dilate
+            roi = cv2.dilate(roi, np.ones((k, k), np.uint8))
+        log("嘴部 ROI：使用先验矩形 x {:.2f}..{:.2f}  y {:.2f}..{:.2f}".format(
+            x0, x1, y0, y1))
+        return roi
+
+    def _build_color_gain(self) -> list:
+        """算每帧的「模型风格 → 实拍风格」增益图。
+
+        ``gain = ref_src / neu_tex``（逐通道，对数域高斯平滑后 exp 回来），
+        在**半分辨率**上算、uint8 量化存下来 —— 每帧只要把它双线性放大
+        再乘到生成图上（~0.7 ms/帧）。
+
+        增益钳在 ``[LO, HI]``：实拍和模型重绘在暗部差得很大，比值会爆，
+        不钳的话暗部会被放大成噪点。
+        """
+        cv2 = self.cv2
+        np = self.np
+        if not self.color_corr:
+            return []
+        lo = self.color_corr_lo
+        hi = self.color_corr_hi
+        half = max(8, self.size // 2)
+        out = []
+        for ref, neu in zip(self.ref_src, self.neu_tex):
+            r2 = cv2.resize(ref, (half, half), interpolation=cv2.INTER_AREA)
+            n2 = cv2.resize(neu, (half, half), interpolation=cv2.INTER_AREA)
+            lg = np.log((r2.astype(np.float32) + 8.0) / (n2.astype(np.float32) + 8.0))
+            lg = cv2.GaussianBlur(lg, (0, 0), self.color_corr_sigma)
+            g = np.clip(np.exp(lg), lo, hi)
+            # 量化到 uint8：步长 (hi-lo)/255 ≈ 0.005，误差 0.25%，看不出来
+            q = np.round((g - lo) * (255.0 / (hi - lo))).astype(np.uint8)
+            out.append(q)
+        log("照片色彩校正：{} 张增益图（{}×{}），增益范围 [{}, {}]".format(
+            len(out), half, half, lo, hi))
+        return out
+
+    def _color_correct(self, mouth, bg_id: int):
+        """把生成图乘上「实拍风格」增益图 —— 见 ``COLOR_CORR_DEFAULT`` 的说明。"""
+        if not self.color_gain:
+            return mouth
+        if bg_id >= len(self.color_gain):
+            # 参考帧比背景帧少（素材不齐）—— 没有对应的增益图就不校正。
+            return mouth
+        cv2 = self.cv2
+        np = self.np
+        g = cv2.resize(self.color_gain[bg_id], (self.size, self.size),
+                       interpolation=cv2.INTER_LINEAR)
+        lo, hi = self.color_corr_lo, self.color_corr_hi
+        gain = g.astype(np.float32) * ((hi - lo) / 255.0) + lo
+        # cv2.multiply 直接饱和到 uint8（比 numpy 的 clip+astype 快 4 倍：
+        # 2.57 ms → 0.65 ms/帧）。舍入规则差 1 级，肉眼无差。
+        return cv2.multiply(mouth, gain, dtype=cv2.CV_8U)
+
+    def _gen_ref_frames_bg(self, avatar_dir: Path, out_dir: Path) -> bool:
+        """从**已解出的背景帧**重裁一份同源参考帧到 ``out_dir``。
+
+        和 ``regen_ref_frames.py`` 同源同参数（JPEG q95、按 face_box 裁），
+        但直接复用引擎已经解好的 ``self.bg_frames`` —— 不用再解一遍视频。
+
+        失败就返回 False，调用方回落到官方 ``ref_frames/``。
+        """
+        cv2 = self.cv2
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            n = 0
+            for i, frame in enumerate(self.bg_frames):
+                crop = frame[self.y1:self.y2, self.x1:self.x2]
+                cv2.imwrite(str(out_dir / "ref_{:05d}.jpg".format(i)), crop,
+                            [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+                n += 1
+            log("形象 {}：同源参考帧缺失，已重裁 {} 张到 {}".format(
+                avatar_dir.name, n, out_dir.name))
+            return n > 0
+        except Exception:  # noqa: BLE001 —— 生成失败就回落到官方参考帧
+            log("形象 {}：重裁同源参考帧失败，回落到官方 ref_frames/".format(
+                avatar_dir.name), exc_info=True)
+            return False
+
+    def _neutral_cache_dir(self, avatar_dir: Path) -> Path:
+        """中性解的落盘缓存目录（按分辨率分档）。
+
+        ⚠️ **在模型目录之外**（见 ``_cache_root``）—— 缓存是运行时产物，
+        不是素材。目录名带形象 id + 素材路径的哈希：不同模型目录下的
+        同名形象不会互相覆盖。
+
+        每张图 = 一个背景帧的中性解码（150 张 ≈ 3 MB），按分辨率分档。
+
+        ⚠️ 目录名里带 **实现版本标记**（``np1``）：中性基准是用**参考帧的
+        隐特征**解出来的，而隐特征来自参考帧编码器 —— 换实现（TorchScript
+        → numpy）后同样的输入会解出**略微不同**的图（w8a8 量化的 decoder
+        会把 1e-6 的输入扰动放大成 18/255 级）。
+        实测：旧引擎（TorchScript）与新实现（numpy）各建一份中性基准时，
+        嘴部蒙版的边界会错开 1 像素，成片有 ~3% 的像素差（PSNR 53.8 dB，
+        肉眼不可见）。**两份缓存混用会让蒙版基准和当前帧的隐特征不对应**
+        —— 所以版本标记是必需的，不是洁癖。
+
+        ⚠️ 目录名里还带 **参考帧来源**（``self.ref_source``）—— 中性基准是
+        「某一套参考帧的隐特征 + 中性参数」解出来的。换参考帧（官方
+        ``ref_frames/`` ↔ 同源重裁 ``ref_frames_bg/``）必须让缓存失效，
+        否则基准和当前帧的隐特征不对应，嘴部蒙版整个跑偏。
+        """
+        tag = hashlib.sha1(
+            "{}|{}|{}".format(avatar_dir.resolve(), self.ref_source,
+                               self.size).encode("utf-8")).hexdigest()[:8]
+        return (_cache_root() / "{}_{}".format(avatar_dir.name, tag)
+                / "neutral_{}_{}".format(self.size, IMPL_VERSION))
+
+    def _load_or_build_neutral(self, avatar_dir: Path, neu_param: np.ndarray,
+                               count: int) -> list:
+        """取中性解码图：**优先读磁盘缓存**，没有就现算并写缓存。
+
+        缓存只依赖（形象, 分辨率, 参考帧, 中性参数），跟具体作业无关 ——
+        所以复用是安全的。JPEG 存的是 uint8 蒙版用的基准图，q92 的误差
+        （±1 级）远小于蒙版的大核低通（21×21/σ=7），不影响结果。
+        """
+        cv2 = self.cv2
+        np = self.np
+        cache_dir = self._neutral_cache_dir(avatar_dir)
+        paths = [cache_dir / "n{:05d}.jpg".format(i) for i in range(count)]
+
+        # ---- 命中缓存 ----
+        if all(p.is_file() for p in paths):
+            try:
+                tex = [cv2.imread(str(p))[:, :, ::-1] for p in paths]
+                if len(tex) == count and all(t is not None and
+                                            t.shape[:2] == (self.size, self.size)
+                                            for t in tex):
+                    log("中性基准命中缓存：{}（{} 张，{}×{}）".format(
+                        cache_dir, count, self.size, self.size))
+                    return tex
+            except Exception:  # noqa: BLE001 —— 缓存坏了就重算
+                pass
+
+        # ---- 现算 ----
+        t0 = time.time()
+        tex = []
+        for lat in self.ref_latents:
+            m = self._decode(lat, neu_param)
+            m = np.clip(np.asarray(m) / 2 + 0.5, 0, 1)
+            tex.append((m[0].transpose(1, 2, 0) * 255).astype(np.uint8))
+        log("中性基准现算 {} 张（{}×{}），用时 {:.1f}s".format(
+            count, self.size, self.size, time.time() - t0))
+
+        # ---- 写缓存（失败无所谓，只是下次再算一遍）----
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            for p, t in zip(paths, tex):
+                cv2.imwrite(str(p), t[:, :, ::-1],
+                            [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        except Exception:  # noqa: BLE001 —— 缓存写失败不影响主流程
+            pass
+        return tex
+
+    def _load_npu(self, avatar_dir: Path):
+        """加载 decoder 的 RKNN2 模型到 RK3588 内置 NPU。
+
+        模型文件按**渲染分辨率**分档存放：
+
+        ==================  ==========================
+        渲染分辨率           模型文件名
+        ==================  ==========================
+        256（默认）          ``net_decode.rknn``
+        384                  ``net_decode_384.rknn``
+        512                  ``net_decode_512.rknn``
+        ==================  ==========================
+
+        encoder / decoder 都是全卷积的，**换分辨率不用改模型**，只是
+        隐特征的空间尺寸变了（256→32²，384→48²，512→64²），所以
+        RKNN 转换时要按对应 shape 重建。
+
+        ⚠️ **没有 CPU 兜底**：模型缺失或加载失败都直接抛异常，整个渲染器
+        建不起来 —— 宁可让作业明确失败，也不偷偷换成慢 3.4 倍的 CPU 路径。
+        """
+        name = ("net_decode.rknn" if self.size == 256
+                else "net_decode_{}.rknn".format(self.size))
+        rknn_path = avatar_dir / name
+        if not rknn_path.is_file():
+            raise RuntimeError(
+                "形象 {} 缺少 {} —— decoder 只有 NPU 这一条路，没有 CPU 兜底。"
+                "（新下载的形象需要在 119 上跑 build_all_decoders.py 转换；"
+                "渲染分辨率 {} 需要对应的模型）".format(
+                    avatar_dir.name, name, self.size))
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from .decoder_npu import DecoderNPU       # noqa: PLC0415
+
+        npu = DecoderNPU(str(rknn_path))
+        try:
+            npu.load()
+        except Exception as exc:
+            # 加载失败要把已建立的 NPU 上下文销毁掉 —— 不然会一直挂着
+            npu.release()
+            raise RuntimeError("decoder NPU 模型加载失败（{}）: {}".format(
+                rknn_path, exc)) from exc
+        return npu
+
+    @property
+    def decoder_backend(self) -> str:
+        """decoder 后端 —— 只有 ``npu`` 这一个取值。"""
+        return "npu"
+
+    def close(self) -> None:
+        """释放渲染器占的资源（NPU 上下文、线程池）。
+
+        渲染器被 LRU 淘汰时调用 —— 不释放的话 NPU 上下文会一直挂着。
+        """
+        if self.npu is not None:
+            try:
+                self.npu.release()
+            except Exception:  # noqa: BLE001 —— 清理路径
+                log("关闭 decoder NPU 异常", exc_info=True)
+            self.npu = None
+        if getattr(self, "compositor", None) is not None:
+            try:
+                self.compositor.close()
+            except Exception as exc:  # noqa: BLE001 —— 清理路径
+                # ⚠️ 进程**退出期**会走到这里：那时 ``sys.meta_path`` 已经没了，
+                # wdnav 的 close() 抛 ImportError —— 那是解释器关停的正常现象，
+                # 不该刷一整段 traceback。
+                log("关闭 GPU 合成器异常（进程退出期属正常）: {}".format(
+                    type(exc).__name__))
+            self.compositor = None
+
+    def _bg_frame_id(self, index: int) -> int:
+        """背景帧在正向 / 反向之间往返（原版行为）。"""
+        if int(index / self.bg_count) % 2 == 0:
+            return index % self.bg_count
+        return self.bg_count - 1 - index % self.bg_count
+
+    def _mouth_alpha(self, mouth_rgb, bg_id: int):
+        """**嘴部蒙版** —— 只贴"真的动了"的嘴部，其余保留背景原图。
+
+        为什么
+        ======
+
+        decoder 输出的是**整张脸**（256×256，含头发、下巴、脖子）。把它不透明地
+        贴回 face_box，有两个后果：
+
+        1. 把背景里**清晰的**原图换成 decoder **重绘的、偏糊的**脸 ——
+           脸的轮廓（发丝过渡、下颌线）从柔和变成硬边，视觉上就是"人头
+           边缘有条缝"；
+        2. decoder 重绘的**唇周皮肤**比原图白一截，贴回去就是一圈**奶白色的
+           晕**（用户说的"嘴巴周围花屏"）。
+
+        关键认识
+        ========
+
+        decoder 是**重绘**模型，不是"在原图上改几个像素"。它重绘出来的脸
+        （哪怕参数是中性、嘴根本不动）跟原图就有明显差异 —— 实测嘴部
+        MAE 14 灰阶、PSNR 21.8 dB，牙齿完全画不出来。
+
+        但这份"重绘误差"**跟嘴型参数无关**：同一个隐特征，用中性参数和用
+        当前参数各解一次，两张解码图里都有这份误差。相减就抵消了：
+
+            Δ = dec(ref_latent, 当前参数) − dec(ref_latent, 中性参数)
+                 └── 只剩嘴型变化 ──┘   └─ 重绘误差被抵消 ─┘
+
+        实测（真实生产参数，4 个形象 × 8 帧）：
+
+        ==============  ==========  ==========  ==========
+        方案              嘴部保真    奶白晕染    脸污染
+        ==============  ==========  ==========  ==========
+        整张脸贴回（老）      7.04       8.30       0.78
+        重绘误差当蒙版        5.58       8.29       0.44
+        **嘴型运动当蒙版**   **5.51**   **0.00**   **0.00**
+        ==============  ==========  ==========  ==========
+
+        晕染和脸污染**归零**，嘴部保真只损失 22%。
+
+        做法
+        =====
+
+        1. 差分：``|生成图 − 中性基准图|``（灰阶，通道取最大）；
+        2. 大核低通（21×21 / σ=7）；
+        3. 低阈值取候选 → **开运算**（9×9）去掉零碎的细结构，只留嘴部那块；
+        4. 阈值化 + 羽化当 alpha 传给合成器 —— **只有嘴部被替换**，脸的
+           边缘、头发、衣领、唇周皮肤全部保留背景原图。
+
+        代价：每帧一次 256×256×3 的差分 + 低通 + 开运算 + 羽化（~1.5 ms）。
+        """
+        cv2 = self.cv2
+        np = self.np
+        base = self.neu_tex[bg_id]
+        d = np.abs(mouth_rgb.astype(np.int16) - base.astype(np.int16)).max(axis=2)
+        d = d.astype(np.float32)
+        if self.mouth_mode == "thr":
+            # 直接在原始差分上阈值（老方案，仅作 A/B 对照）
+            lp = d
+        else:
+            # 大核低通：成片亮区保幅、细线压低
+            lp = cv2.GaussianBlur(d, (self.mouth_preblur, self.mouth_preblur),
+                                  self.mouth_preblur_sigma)
+        w = np.clip((lp - self.mouth_diff_lo)
+                    / float(self.mouth_diff_hi - self.mouth_diff_lo), 0.0, 1.0)
+        if self.mouth_mode == "blob":
+            # 开运算：把脸缘那条细弧抹掉，只留嘴部的块
+            b = (lp > self.mouth_diff_lo).astype(np.uint8)
+            k = np.ones((self.mouth_blob_open, self.mouth_blob_open), np.uint8)
+            b = cv2.morphologyEx(b, cv2.MORPH_OPEN, k)
+            b = cv2.morphologyEx(b, cv2.MORPH_CLOSE, k)
+            soft = cv2.GaussianBlur(b.astype(np.float32),
+                                    (self.mouth_blur, self.mouth_blur), self.mouth_sigma)
+            w = w * soft
+        else:
+            w = cv2.GaussianBlur(w, (self.mouth_blur, self.mouth_blur),
+                                 self.mouth_sigma)
+        alpha = (np.clip(w, 0.0, 1.0) * 255.0).astype(np.uint8)
+        if self.mouth_roi is not None:
+            # **嘴部 ROI 硬约束** —— 蒙版不许越出嘴部区域。
+            #
+            # 没有这一层，AdaIN 调制带来的「整张脸都跟着变」（下颌被画亮、
+            # 下颌轮廓重画）会通过差分蒙版漏到下巴上；而官方参考帧是**另一段
+            # 视频**，它那个版本的下颌带一圈硬亮边，贴过去就是「下巴发白」。
+            alpha = (alpha.astype(np.float32)
+                     * (self.mouth_roi.astype(np.float32) / 255.0)).astype(np.uint8)
+        if self.mouth_min_area > 0:
+            alpha = self._drop_small_blobs(alpha)
+        return alpha
+
+    def _drop_small_blobs(self, alpha):
+        """去掉蒙版里**孤立的小连通块**（耳朵、鼻孔那种零碎响应）。
+
+        这种小块被贴回画面就是一个小方块（用户会看成"脸上多了个亮斑"）。
+        嘴部主体动辄几千像素，所以按面积一刀切掉小块是安全的。
+        """
+        cv2 = self.cv2
+        np = self.np
+        binary = (alpha > 16).astype(np.uint8)
+        ncc, lab, st, _ = cv2.connectedComponentsWithStats(binary, 8)
+        if ncc <= 1:
+            return alpha
+        keep = np.zeros(ncc, dtype=bool)
+        for k in range(1, ncc):
+            if int(st[k, cv2.CC_STAT_AREA]) >= self.mouth_min_area:
+                keep[k] = True
+        if not keep.any() or keep[1:].all():
+            return alpha
+        return alpha * keep[lab].astype(np.uint8)
+
+    def _decode(self, latents, param256):
+        """跑一次 decoder，返回 ``(1,3,H,W)`` float32。
+
+        ``latents`` 是 NHWC 的 numpy 列表（``[s0,s1,s2,s3]``），
+        ``param256`` 是 AdaIN 调制信号 ``(1,256)``。
+
+        ⚠️ **只有 NPU 一条路** —— 推理失败直接抛异常，不回退 CPU。
+        """
+        np = self.np
+        return self.npu.infer({
+            "input": latents[3], "param": param256,
+            "skip": latents[2], "skip2": latents[1], "skip3": latents[0],
+        })
+
+    def _emit_progress(self, payload: dict) -> None:
+        """把渲染进度交给回调（没有回调就丢掉）。"""
+        cb = self.on_progress
+        if cb is None:
+            return
+        try:
+            cb(payload)
+        except Exception:  # noqa: BLE001 —— 进度回调不该影响渲染
+            log("进度回调异常", exc_info=True)
+
+    def _compose(self, bg_id: int, mouth):
+        """嘴部贴图 → 贴回背景帧的整幅画面 ``(H, W, 3)`` uint8 BGR。
+
+        单独拎出来是因为它现在是渲染流水线里**唯一的 CPU 重活**
+        （调色 + 蒙版 + 合成 ~22 ms/帧）—— 要挪到另一条线程跟 NPU 解码重叠。
+        """
+        cv2 = self.cv2
+        np = self.np
+
+        # 嘴部蒙版：只贴"真的变了"的嘴部，其余保留背景原图。
+        # （整张脸贴回去会把背景里清晰的脸换成 decoder 重绘的糊脸，
+        #   脸缘轮廓变成硬边 —— 那就是"人头右侧有条缝"。）
+        #
+        # ⚠️ **必须在色彩校正之前算**。校正的增益图 ``gain = ref/neu``
+        # 本身是有结构的（|cc(neutral) − neutral| 能覆盖 15% 的画面、最大
+        # 113 级），拿校正后的图去和中性基准比，等于把增益图的结构也算进
+        # 差分里 —— 实测蒙版响应面积从 25% 涨到 35%，多出来的全是假响应。
+        alpha = self._mouth_alpha(mouth, bg_id) if self.mouth_mask else None
+
+        # 照片色彩校正：把 decoder 的画法换成实拍的画法（嘴型不动）。
+        # 不做这一步，贴回的就是模型重绘的"假牙 + 涂抹感"嘴唇。
+        mouth = self._color_correct(mouth, bg_id)
+
+        if self.compositor is not None:
+            # GPU 离屏合成：缩放贴图（Catmull-Rom 重建）+ 羽化叠加一步做完，
+            # CPU 不再碰 resize / 加权混合。
+            # 合成画布只取 face_box 那一块 —— DMA-BUF 回读是设备内存，
+            # 整幅画布回读要 24 ms/帧，脸这一块只要 ~1.7 ms。
+            full = self.bg_frames[bg_id].copy()
+            full[self.y1:self.y2, self.x1:self.x2] = self.compositor.composite(
+                self.bg_frames[bg_id][self.y1:self.y2, self.x1:self.x2],
+                mouth, alpha)
+            return full
+
+        up = cv2.resize(mouth, (self.x2 - self.x1, self.y2 - self.y1))
+        up = up[:, :, ::-1]                 # RGB → BGR
+        full = self.bg_frames[bg_id].copy()
+        region = full[self.y1:self.y2, self.x1:self.x2, :]
+        if alpha is None:
+            w = 1.0 - self.merge_mask
+        else:
+            w = cv2.resize(alpha, (self.x2 - self.x1, self.y2 - self.y1),
+                           interpolation=cv2.INTER_LINEAR
+                           ).astype(np.float32)[:, :, None] / 255.0
+        full[self.y1:self.y2, self.x1:self.x2, :] = (
+            up.astype(np.float32) * w
+            + region.astype(np.float32) * (1.0 - w)).astype(np.uint8)
+        return full
+
+    def _write_frame(self, index: int, full) -> None:
+        """把一帧写进 ``out_dir``。
+
+        **先写临时名再 rename** —— 写文件的过程中文件是半截的，而调用方
+        （数字人卡片）会在渲染过程中**轮询这个目录**数帧数。半截的 JPEG
+        被当成完整帧读走 ⇒ 浏览器拿到一张坏图。``os.replace`` 在同一
+        文件系统上是原子的 ⇒ 目录里出现的永远是完整帧。
+
+        ⚠️ 临时名保留 ``.jpg`` 后缀 —— ``cv2.imwrite`` 靠扩展名判格式。
+        """
+        cv2 = self.cv2
+        final = self._out_dir / "{:05d}.jpg".format(index)
+        tmp = self._out_dir / "{:05d}.part.jpg".format(index)
+        cv2.imwrite(str(tmp), full, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        os.replace(str(tmp), str(final))
+
+    def render(self, params, out_dir: Path, progress_every: int = 5,
+               start_index: int = 0) -> int:
+        """嘴型参数 ``[T, 32]`` → 逐帧 JPEG。返回帧数。
+
+        ``start_index``
+            **帧号偏移** —— 分段渲染时用（见 ``AvatarBackend.run_audio`` 的
+            ``frame_offset``）。它同时影响两件事：
+
+            * 写出去的文件名（``00000.jpg`` → ``00135.jpg``…）—— 调用方按帧号
+              取帧，帧号在整个作业里必须连续；
+            * 背景帧的挑选（``_bg_frame_id``）—— 段与段之间背景帧要**接着
+              上一段**继续乒乓循环，不能每段都从头开始（否则段边界画面会跳）。
+
+            帧号和背景帧都用**全局**序号算，段内的嘴型参数索引不变。
+
+        流水线
+        ======
+        逐帧要干三件事：**NPU 解码**（~60 ms）、**CPU 后处理**（调色 + 蒙版 +
+        合成，~22 ms）、**JPEG 编码**（~10 ms）。串行叠起来 ~92 ms/帧。
+
+        * **CPU 后处理整体挪到一条专用线程** —— 与 NPU 解码重叠；
+        * JPEG 编码在后处理线程里就地做（OpenCV 的 ``imwrite`` 释放 GIL，
+          所以它自己又能和下一次解码重叠）。
+
+        为什么能重叠：NPU 解码走 ``ctypes.CDLL``（不是 PyDLL）⇒
+        ``rknn_run`` 期间**释放 GIL**；后处理全是 numpy / OpenCV 的重活，
+        也都释放 GIL。两边各跑各的，单帧从 ~92 ms 压到 ~62 ms。
+
+        ⚠️ **GPU 离屏合成不能流水线** —— EGL 上下文绑在创建它的线程上，
+        换线程用不了。所以有 ``compositor`` 时退回串行（只靠 JPEG 线程池
+        重叠）。
+
+        ⚠️ 后处理线程**只读**渲染器的共享状态（背景帧 / 增益图 / 中性图），
+        不写 —— 那些在渲染开始前就全准备好了。
+        """
+        cv2 = self.cv2
+        np = self.np
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self._out_dir = out_dir
+        count = 0
+        total = int(params.shape[0])
+
+        # AdaIN 调制信号（32 维嘴型参数 → 256 维 gamma/beta）**整段一次算完**。
+        # 逐帧调用的话，光调度就要 ~6 ms —— 比 NPU 推理本身还贵，而且完全
+        # 与帧数成正比。
+        params256 = self.bs_proj(np.asarray(params, dtype=np.float32))
+
+        if total <= 0:
+            return 0
+
+        # ---- GPU 合成路径：上下文不能跨线程，保持串行 ---- #
+        if self.compositor is not None:
+            for index in range(total):
+                bg_id = self._bg_frame_id(index + start_index)
+                mouth = self._decode(self.ref_latents[bg_id],
+                                     params256[index:index + 1])
+                mouth = np.clip(np.asarray(mouth) / 2 + 0.5, 0, 1)
+                mouth = (mouth[0].transpose(1, 2, 0) * 255).astype(np.uint8)
+                self._write_frame(index + start_index,
+                                  self._compose(bg_id, mouth))
+                count += 1
+                if progress_every and count % progress_every == 0:
+                    self._emit_progress({"count": count, "total": total})
+            if progress_every:
+                self._emit_progress({"count": count, "total": total})
+            return count
+
+        # ---- CPU 合成路径：后处理线程跟 NPU 解码重叠 ---- #
+        work: "Queue" = Queue(maxsize=POST_QUEUE_DEPTH)
+        state = {"written": 0, "error": None}
+        lock = threading.Lock()
+
+        def _post_loop():
+            while True:
+                item = work.get()
+                if item is None:
+                    return
+                if state["error"] is not None:
+                    continue          # 已经在报错 —— 把剩下的丢掉，别让主线程堵死
+                index, bg_id, mouth = item
+                try:
+                    self._write_frame(index, self._compose(bg_id, mouth))
+                except Exception as exc:  # noqa: BLE001
+                    with lock:
+                        state["error"] = exc
+                    return
+                with lock:
+                    state["written"] += 1
+
+        th = threading.Thread(target=_post_loop, name="avatar-post", daemon=True)
+        th.start()
+        try:
+            for index in range(total):
+                bg_id = self._bg_frame_id(index + start_index)
+                mouth = self._decode(self.ref_latents[bg_id],
+                                     params256[index:index + 1])
+                mouth = np.clip(np.asarray(mouth) / 2 + 0.5, 0, 1)
+                mouth = (mouth[0].transpose(1, 2, 0) * 255).astype(np.uint8)
+                work.put((index + start_index, bg_id, mouth))
+                if progress_every and (index + 1) % progress_every == 0:
+                    with lock:
+                        written = state["written"]
+                    self._emit_progress({"count": written, "total": total})
+        finally:
+            work.put(None)          # 收尾信号
+            th.join()
+
+        with lock:
+            err = state["error"]
+            written = state["written"]
+        if err is not None:
+            raise err
+        if progress_every:
+            self._emit_progress({"count": written, "total": total})
+        return written
+
+
+def load_renderer(avatar_dir: Path, size: int = 0,
+                  on_progress: Optional[Any] = None):
+    """按形象取渲染器（带 LRU 缓存）。
+
+    ``avatar_dir`` 是**素材目录**（``<模型目录>/avatars/<id>/``），由调用方
+    解析好传进来 —— SDK 不需要知道形象库怎么组织。
+    """
+    key = str(avatar_dir)
+    renderer = _RENDERERS.get(key)
+    if renderer is not None:
+        _RENDERERS.move_to_end(key)
+        return renderer
+    # ⚠️ **素材就绪的判据是 decoder 的 RKNN**，不是 ``net_decode.pt`` ——
+    # 后者只用来导出 ``bs_proj`` 权重（``bs_proj.npz``），运行时用不到。
+    size = int(size or os.environ.get("WDNAI_AVATAR_RENDER_SIZE") or 384)
+    npu_name = ("net_decode.rknn" if size == 256
+                else "net_decode_{}.rknn".format(size))
+    if not (avatar_dir / npu_name).is_file():
+        raise RuntimeError(
+            "形象素材缺失: {}（缺 {} —— 素材就绪的判据是 decoder 的 RKNN）".format(
+                avatar_dir, npu_name))
+    renderer = Renderer(avatar_dir, size=size, on_progress=on_progress)
+    _RENDERERS[key] = renderer
+    while len(_RENDERERS) > RENDER_CACHE_SIZE:
+        old_key, old = _RENDERERS.popitem(last=False)
+        try:
+            old.close()
+        except Exception:  # noqa: BLE001 —— 清理路径
+            log("释放渲染器异常: {}".format(old_key), exc_info=True)
+        log("渲染器缓存淘汰: {}".format(old_key))
+    return renderer
+
+
+__all__ = ["Renderer", "load_renderer", "close_all_renderers", "log"]

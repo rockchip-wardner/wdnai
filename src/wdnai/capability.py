@@ -101,6 +101,12 @@ class SoftwareCapability(str, Enum):
     #: ``@Generable`` 动作 schema（agent 的 click/type/key…）与 ``@Callable``
     #: 工具调度（副作用在主进程执行）。
     TOOL_CALL = "swcap_tool_call"
+    #: 音频 → **逐帧视频**。数字人（LiteAvatar）：音频 → Paraformer 特征
+    #: （NPU）→ 32 维嘴型参数（NPU）→ decoder 重绘嘴部（NPU）→ 合成成帧。
+    #: 输出是**帧序列**（走 ``VideoAttachment``），不是文本也不是单张图。
+    #: 与 ``TEXT_TO_IMAGE`` 分开是必要的：文生图是「一句话进、一张图出」，
+    #: 数字人是「一段音频进、一串帧出」，调用方要的产物形态完全不同。
+    AVATAR_RENDER = "swcap_avatar_render"
 
     def __str__(self) -> str:
         # 见模块 docstring：不覆写会让全站 f-string 文案变成 "Cap.TEXT_CHAT"。

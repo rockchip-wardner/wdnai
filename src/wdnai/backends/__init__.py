@@ -5,6 +5,7 @@ from typing import Dict, Optional, Sequence, Type, Union
 
 from ..model import ModelSpec
 from ._common import resolve_device_id
+from .avatar import AvatarBackend
 from .depth_anything import DepthAnythingBackend
 from .embedding import EmbeddingBackend
 from .image import ImageBackend
@@ -26,6 +27,10 @@ _REGISTRY: Dict[str, Type] = {
     # 文生图（Qwen-Image-2.1）。``backends/image.py`` 不 import librknn3 ——
     # 它驱动 C++ 运行时子进程，因此在非 RK 机器上 import 也是安全的。
     "image": ImageBackend,
+    # 数字人（LiteAvatar）。``backends/avatar.py`` import librknn2（RKNN2 的
+    # ctypes 封装）—— 与 asr / omni 一样在 factory 里按需 import，避免在
+    # 非 RK 机器上 import wdnai 就 segfault。
+    "avatar": AvatarBackend,
 }
 
 
@@ -73,7 +78,7 @@ def build_backend(
     if cls is None:
         raise ValueError(
             f"Unknown kind: {spec.kind!r} (expected 'llm' / 'vlm' / 'tts' / 'omni' / "
-            f"'asr' / 'embedding' / 'grounding' / 'depth' / 'image')"
+            f"'asr' / 'embedding' / 'grounding' / 'depth' / 'image' / 'avatar')"
         )
     return cls(spec, npu=npu, device_id=device_id)
 
@@ -82,5 +87,6 @@ __all__ = [
     "TextBackend", "VLMBackend", "MultiCardVLMBackend",
     "TTSBackend", "EmbeddingBackend", "LocateAnythingBackend",
     "OmniBackend", "ASRBackend", "DepthAnythingBackend", "ImageBackend",
+    "AvatarBackend",
     "build_backend", "resolve_device_id",
 ]
