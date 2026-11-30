@@ -687,6 +687,9 @@ class Renderer:
             raise ValueError(
                 "WDNAI_AVATAR_COLOR_CORR_SRC 只支持 'bg' / 'ref'，当前是 {!r}".format(
                     self.color_corr_src))
+        #: 嘴型参数的**补偿倍数**（同源 latent 下嘴张得小，用它补幅度）。
+        #: 1.0 = 不补偿（默认）。
+        self.mouth_gain = float(os.environ.get("WDNAI_AVATAR_MOUTH_GAIN") or 1.0)
 
         # 参考帧 → 隐特征（一次算好，之后复用）
         #
@@ -705,60 +708,102 @@ class Renderer:
         # 显式覆盖参考帧目录（``ref_frames`` / ``ref_frames_bg`` / 任意目录名）——
         # A/B 对比和临时回退用。
         #
-        # ⚠️⚠️ **优先用官方 ``ref_frames/``**，不是同源重裁的 ``ref_frames_bg/``。
+        # ⚠️⚠️ **latent 默认用同源 ``ref_frames_bg/``**，不是官方 ``ref_frames/``。
         #
-        # 为什么（实测，见 ``docs/avatar-mouth-fix``）：
-        # decoder 是 **AdaIN 调制** —— 隐特征编码的是「这张脸的静态统计量」，
-        # 嘴型参数是**相对**隐特征的调制量。所以隐特征里带的先验（嘴是张着
-        # 还是闭着）会**直接压制**嘴型参数的效果：
+        # 曾经的结论是反的（2026-11-30 订正）：当时只用 ``P17CcHqX4clKDXK3O_iFMR8A``
+        # 一个形象量过「口腔暗像素」，得出「官方 ref 幅度 4249~4985 vs 同源
+        # 2402~3209 ⇒ 官方 ref 更好」。**18 个形象全量实测后这个结论不成立**
+        # —— 官方 ref 只在个别形象上更好，多数形象反而**压制**幅度：
         #
-        # * 官方 ``ref_frames/`` —— 上游素材包原样，参考帧里嘴是**张开/说话**的
-        #   状态 ⇒ decoder 的先验偏「张嘴」⇒ 嘴型参数一推就张得开。
-        # * ``ref_frames_bg/`` —— 从 ``bg_video.mp4`` 同帧重裁，嘴是**闭合**的
-        #   ⇒ 先验偏「闭嘴」⇒ 同样幅度的嘴型参数只能让嘴轻微变化，
-        #   实测口腔暗像素 2402~3209 vs 官方路线的 4249~4985。
+        # ==========================  ==========  ==========
+        # 形象                          官方 ref     同源 bg
+        # ==========================  ==========  ==========
+        # P1-64AzfrJY037WpS69RiUMw        356        **3174**
+        # P1-aEYbtyyVpaMF2dSSpMxCw        729       **17754**
+        # P1CgOolwJwkGaZLu3BDN6S_w        495        **5309**
+        # P1VNnC7-CkyhEXGujcILIlZA       1692        **4701**
+        # P17CcHqX4clKDXK3O_iFMR8A       1778         1831
+        # ==========================  ==========  ==========
         #
-        # 同源重裁当初是为了消「脸缘接缝」（decoder 输出贴回背景时对不齐）。
-        # 但现在贴图走**嘴部蒙版**（只贴动的嘴部，保留背景清晰的脸），
-        # 接缝本来就小。
+        # 真正的原因是**几何**：decoder 重绘的嘴必须和背景帧的嘴在**同一个位置**。
+        # 官方 ref 是另一次拍摄，嘴的位置/状态跟 bg 视频对不上 ⇒ 贴回去是
+        # **双层嘴**（背景闭着的唇 + 贴图张开的唇，上下错开一截）。
+        # 同源 ref 是 bg 视频同一时刻裁的 ⇒ 几何完全对齐。
+        #
+        # 实测 18 个形象的纵向错位（贴图 vs 背景，canvas 像素）：
+        # 官方 ref **−0.1 ~ −8.1 px**，同源 **全部 ≤ 0.6 px**。
+        #
+        # ⚠️ 但**嘴部 ROI 的定位源仍用官方 ref** —— 它的定位信号是「官方 ref
+        # （嘴张开）− 同源 bg 裁剪（嘴闭合）」的差异，用同源图就是自己减自己
+        # ⇒ ROI 退化成先验矩形 ⇒ 蒙版放行到下巴 ⇒ 贴出方形亮斑。
+        # ⇒ **latent 源与 ROI 源必须分开**（见下面）。
         #
         # ⚠️ 官方 ``ref_frames/`` 和 ``bg_video.mp4`` **不是同一段素材** ——
         # 实测同号脸块 MAE：官方 7.2 vs 同源重裁 0.45（JPEG 噪声级），
-        # 官方那张的嘴是**张开/说话**的，背景视频里是**闭合**的。
+        # 官方那张的嘴是**张开/说话**的，背景视频里常常是**闭合**的。
         #
-        # ⇒ 两套素材**各管一件事**，不能互相替代：
+        # ⇒ 三套素材**各管一件事**，不能互相替代：
         #
-        # * **隐特征（latent）** 用官方 ``ref_frames/`` —— 要的是「张嘴先验」
-        #   （见上面），嘴型幅度才推得开；
+        # * **隐特征（latent）** 用**同源** ``ref_frames_bg/`` —— decoder 重绘的
+        #   嘴必须和背景帧的嘴**在同一个位置**，否则贴回去是「双层嘴」
+        #   （背景闭着的唇 + 贴图张开的唇，上下错开一截）。
+        #   实测 18 个形象：同源 latent 的纵向错位全部 ≤ 0.4 px，官方
+        #   ref 是 −0.1 ~ −5.7 px。
+        # * **嘴部 ROI 的定位** 用**官方** ``ref_frames/`` —— 它嘴是张开的，
+        #   「张嘴 vs 闭合」的差异能把嘴**找出来**。用同源图做定位等于自己
+        #   减自己（差异恒 0）⇒ ROI 退化成先验矩形 ⇒ 蒙版放行到下巴，
+        #   贴出一块方形亮斑。
         # * **增益图的分子** 用同源 bg 裁剪 —— 要的是「嘴部状态跟中性基准
         #   一致」（都闭合），比值才不是垃圾（见 ``COLOR_CORR_SRC_DEFAULT``）。
         #
-        # 换句话说：**参考帧来源只影响 latent，增益图来源单独选**。
+        # 换句话说：**latent / ROI / 增益图**三者的来源各自独立。
         forced = (os.environ.get("WDNAI_AVATAR_REF_DIR") or "").strip()
         official_dir = avatar_dir / "ref_frames"
         bg_ref_dir = avatar_dir / "ref_frames_bg"
-        ref_source = "official"
+        have_official = official_dir.is_dir() and any(official_dir.glob("ref_*.jpg"))
+
+        # ---- latent 源：默认同源（几何对齐优先） ---- #
+        latent_src = (os.environ.get("WDNAI_AVATAR_LATENT_SRC") or "bg").strip().lower()
         if forced:
             ref_dir = avatar_dir / forced
             ref_source = "forced:" + forced
-        elif official_dir.is_dir() and any(official_dir.glob("ref_*.jpg")):
-            ref_dir = official_dir
-        elif bg_ref_dir.is_dir() and any(bg_ref_dir.glob("ref_*.jpg")):
-            ref_dir = bg_ref_dir
-            ref_source = "bg"
-        elif (avatar_dir / "bg_video.mp4").is_file():
-            # 官方参考帧和同源重裁都没有 ⇒ 现生成一份同源的。
-            #
-            # 引擎本来就解了 bg_video.mp4（合成器要用背景帧），直接拿这些
-            # 帧裁一份就行，不用再解一遍视频。
-            #
-            # ⚠️ 这是**兜底**：同源重裁的参考帧嘴是闭合的，嘴型幅度会被压制
-            # （见上面的说明）。能拿到官方 ``ref_frames/`` 时务必用它。
-            if self._gen_ref_frames_bg(avatar_dir, bg_ref_dir):
+        elif latent_src == "ref":
+            if have_official:
+                ref_dir = official_dir
+                ref_source = "official"
+            elif bg_ref_dir.is_dir() and any(bg_ref_dir.glob("ref_*.jpg")):
                 ref_dir = bg_ref_dir
-                ref_source = "generated"
+                ref_source = "bg"
+            else:
+                ref_dir = official_dir
+                ref_source = "official"
         else:
-            ref_dir = official_dir
+            # 同源优先；没有就现生成一份（同源 = 从 bg_video 重裁）。
+            have_bg = bg_ref_dir.is_dir() and any(bg_ref_dir.glob("ref_*.jpg"))
+            if not have_bg:
+                generated = self._gen_ref_frames_bg(avatar_dir, bg_ref_dir)
+                have_bg = generated and any(bg_ref_dir.glob("ref_*.jpg"))
+            if have_bg:
+                ref_dir = bg_ref_dir
+                ref_source = "bg"
+            elif have_official:
+                # 裁不出同源（异常素材）⇒ 回落官方。
+                ref_dir = official_dir
+                ref_source = "official"
+            else:
+                raise RuntimeError(
+                    "形象 {} 没有可用的参考帧（既没有 ref_frames_bg/，"
+                    "也没法从 bg_video.mp4 重裁）".format(avatar_dir.name))
+
+        # ---- ROI 源：默认官方 ref（张嘴的差异能把嘴定位出来） ---- #
+        roi_src = (os.environ.get("WDNAI_AVATAR_ROI_SRC") or "ref").strip().lower()
+        if roi_src == "bg":
+            roi_dir = bg_ref_dir
+        elif have_official:
+            roi_dir = official_dir
+        else:
+            roi_dir = ref_dir
+        self.roi_source = roi_dir.name
         #: 参考帧来源 —— 参与中性基准缓存的 hash（换来源 ⇒ 缓存自动失效）。
         self.ref_source = ref_source
         log("参考帧来源：{}（{}）".format(ref_source, ref_dir.name))
@@ -779,6 +824,28 @@ class Renderer:
             # 参考帧编码器（numpy / OpenCV 等价实现）—— 直接吃 uint8 RGB。
             lat = self.encoder.encode(img)
             self.ref_latents.append(lat)
+
+        # ---- ROI 源的原图（嘴部定位用） ---- #
+        #
+        # ⚠️ **必须和 latent 源解耦** —— ROI 的定位信号是「官方 ref（嘴张开）
+        # 与同源 bg 裁剪（嘴闭合）的差异」。latent 若也用同源，这两张图就是
+        # 同一批像素 ⇒ 差异恒 0 ⇒ ROI 退化成先验矩形 ⇒ 蒙版放行到下巴 ⇒
+        # 贴出一块方形亮斑。
+        self.roi_src: list = []
+        if roi_dir != ref_dir:
+            roi_files = sorted(roi_dir.glob("ref_*.jpg"))[:self.bg_count]
+            for path in roi_files:
+                img = cv2.imread(str(path))
+                if img is None:
+                    continue
+                img = cv2.cvtColor(img[:, :, 0:3], cv2.COLOR_BGR2RGB)
+                self.roi_src.append(
+                    cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR))
+        if not self.roi_src:
+            # 没有独立的 ROI 源（或者它就是 latent 源）⇒ 退而用 latent 的原图。
+            self.roi_src = self.ref_src
+        else:
+            log("嘴部 ROI 定位源：{}（与 latent 源分开）".format(roi_dir.name))
 
         # decoder 的 NPU 后端 —— **唯一一条路**，加载失败直接抛异常。
         #
@@ -826,10 +893,14 @@ class Renderer:
         —— 而「|生成图 − 中性图|」这个信号下颌是**净变亮**的。
 
         跨帧平均 → 低通 → 阈值 → 连通块 → 取**离嘴部先验最近**的那块。
+
+        ⚠️ 用的是 ``self.roi_src``（ROI 定位源），**不是** ``self.ref_src``
+        （latent 源）。latent 若也用同源图，这两张就是同一批像素 ⇒ 差异
+        恒 0 ⇒ ROI 退化成先验矩形 ⇒ 蒙版放行到下巴 ⇒ 贴出方形亮斑。
         """
         cv2 = self.cv2
         np = self.np
-        n = len(self.ref_src)
+        n = len(self.roi_src)
         size = self.size
         if not n or not self.bg_frames:
             return None
@@ -845,7 +916,7 @@ class Renderer:
                 continue
             # 背景是 BGR、参考帧是 RGB → 转成同一通道序再比
             bg = cv2.resize(crop[:, :, ::-1], (size, size), interpolation=cv2.INTER_AREA)
-            ref = self.ref_src[i]
+            ref = self.roi_src[i]
             acc += np.abs(ref.astype(np.int16) - bg.astype(np.int16)).max(axis=2).astype(np.float32)
             used += 1
         if not used:
@@ -992,10 +1063,17 @@ class Renderer:
             lg = np.log((r2.astype(np.float32) + 8.0) / (n2.astype(np.float32) + 8.0))
             lg = cv2.GaussianBlur(lg, (0, 0), self.color_corr_sigma)
             g = np.clip(np.exp(lg), lo, hi)
-            if roi is not None and roi.any():
-                # **嘴部状态一致性自检** —— 分子和分母在嘴部应当是同一副
-                # 样子（都闭嘴）。差异大 ⇒ 状态不一致（分子嘴张着、分母嘴
-                # 闭着）⇒ 嘴部的比值是垃圾，不能用。
+            if roi is not None and roi.any() and self.color_corr_src == "ref":
+                # **嘴部状态一致性自检** —— 只对 ``ref`` 源有意义。
+                #
+                # 默认的 ``bg`` 源：分子 = 同源 bg 实拍（嘴闭合），分母 =
+                # decoder 的中性解（嘴也是闭合的）⇒ 状态天然一致，不需要判。
+                # ⚠️ 别用「分子 vs 分母的像素差」当判据 —— decoder 的**重绘
+                # 误差**本身就有 26~28 级（同源实拍 vs 中性解，实测），跟嘴
+                # 开合无关 ⇒ 会误判。
+                #
+                # ``ref`` 源：分子是官方 ref（嘴张开），分母闭合 ⇒ 状态不一致，
+                # 嘴部的比值是「张开 ÷ 闭合」的垃圾 ⇒ 嘴部不做逐像素校正。
                 d = np.abs(r2.astype(np.int16) - n2.astype(np.int16)).max(axis=2)
                 if float(d[roi].mean()) > COLOR_CORR_MOUTH_STATE_MAX:
                     g = self._fill_gain_mouth(g, roi)
@@ -1462,7 +1540,22 @@ class Renderer:
         # AdaIN 调制信号（32 维嘴型参数 → 256 维 gamma/beta）**整段一次算完**。
         # 逐帧调用的话，光调度就要 ~6 ms —— 比 NPU 推理本身还贵，而且完全
         # 与帧数成正比。
-        params256 = self.bs_proj(np.asarray(params, dtype=np.float32))
+        #
+        # ⚠️ ``mouth_gain`` —— 嘴型幅度的**补偿倍数**。
+        #
+        # 换用同源 latent 之后（几何对齐优先，见上面的参考帧来源说明），
+        # decoder 的先验偏「闭嘴」⇒ 同样大小的嘴型参数推出来的嘴**张得更小**。
+        # 这个倍数把参数放大，补回幅度 —— 几何不受影响（几何来自 latent）。
+        #
+        # 实测（形象 P1CgOolwJwkGaZLu3BDN6S_w，口腔暗像素）：k=1.0 → 498、
+        # 1.3 → 881、1.6 → 1179、2.0 → 1522（线性）。
+        #
+        # ⚠️ 各形象的幅度基数差很多（实测 103~2876，28 倍）⇒ 固定倍数不可能
+        # 对所有形象都合适；这里只提供**手动补偿**的能力，默认 1.0（不改）。
+        params_in = np.asarray(params, dtype=np.float32)
+        if self.mouth_gain != 1.0:
+            params_in = params_in * float(self.mouth_gain)
+        params256 = self.bs_proj(params_in)
 
         if total <= 0:
             return 0
