@@ -185,6 +185,19 @@ MOUTH_ROI_DEFAULT = 1
 MOUTH_ROI_DIFF_T = 30
 #: 膨胀核（把嘴部块往外放一点，容得下嘴唇的活动范围）
 MOUTH_ROI_DILATE = 9
+#: 嘴部 ROI 的**羽化半径**（σ，canvas 像素）—— 贴图蒙版裁剪用。
+#:
+#: ⚠️ **为什么必须羽化** —— ROI 是**二值**的（0/255）。拿它直接裁蒙版
+#: (``alpha *= roi/255``) 等于在 ROI 的边界上**一刀切下去** ⇒ 成片嘴缘留一条
+#: **阶梯状硬边**（蒙版的阈值 + ROI 的锯齿边叠在一起）⇒ 用户说的「嘴唇有贴图错误」。
+#: 典型现场：下唇右下角一个方方正正的切口，贴着下巴。
+#:
+#: ⇒ 裁剪改用羽化版（``GaussianBlur(roi, σ)``），边界变成软过渡 ⇒ 硬边消失。
+#:
+#: 实测（P1-64Az，嘴部同参数对照）：嘴部误差 3.17 → 2.95（σ6）→ 2.86（σ8），
+#: 下巴误差 2.11 → 2.02 → 1.95（羽化不会让蒙版漏到下巴，反而更干净）。
+#: 环境变量 ``WDNAI_AVATAR_ROI_FEATHER``，设 0 = 回到旧的硬裁行为。
+MOUTH_ROI_FEATHER = 6.0
 #: 嘴部先验（canvas 相对坐标）—— 18 个官方形象实测：嘴部中心 x 0.50 / y 0.54
 MOUTH_ROI_PRIOR_X = 0.50
 MOUTH_ROI_PRIOR_Y = 0.54
@@ -663,11 +676,17 @@ class Renderer:
                                or MOUTH_ROI_DIFF_T)
         self.mouth_roi_dilate = int(os.environ.get("WDNAI_AVATAR_MOUTH_ROI_DILATE")
                                     or MOUTH_ROI_DILATE)
+        #: 嘴部 ROI 的**羽化半径**（σ，canvas 像素）—— 见 ``MOUTH_ROI_FEATHER``。
+        self.mouth_roi_feather = float(os.environ.get("WDNAI_AVATAR_ROI_FEATHER")
+                                       or MOUTH_ROI_FEATHER)
         #: 蒙版里小于这个面积的连通块直接丢掉（耳朵/鼻孔那种零碎响应）
         self.mouth_min_area = int(os.environ.get("WDNAI_AVATAR_MOUTH_MIN_AREA")
                                   or MOUTH_MIN_AREA_DEFAULT)
         #: 嘴部 ROI（canvas 尺寸 uint8 0/255）—— 加载时算一次。
         self.mouth_roi = None
+        #: 嘴部 ROI 的**羽化版**（uint8 0..255，边界是软过渡）——
+        #: 蒙版裁剪必须用它，用二值版会在嘴缘留一条阶梯状硬边。
+        self.mouth_roi_soft = None
 
         # 照片色彩校正的参数（构造时读环境变量）。
         self.color_corr = (os.environ.get("WDNAI_AVATAR_COLOR_CORR")
@@ -875,6 +894,8 @@ class Renderer:
         # 必须在参考帧和背景帧都就绪之后算：它比的是「参考帧 vs 同源背景裁剪」。
         # 也要**排在增益图之前** —— 增益图的状态一致性自检要用这张蒙版。
         self.mouth_roi = self._build_mouth_roi() if self.mouth_roi_on else None
+        # 羽化版 —— 贴图蒙版裁剪用它（见 ``MOUTH_ROI_FEATHER``）。
+        self.mouth_roi_soft = self._feather_roi(self.mouth_roi)
 
         # **照片色彩校正的增益图** —— 静态（每帧一张），加载时算好。
         self.color_gain = self._build_color_gain()
@@ -994,6 +1015,31 @@ class Renderer:
         log("嘴部 ROI：使用先验矩形 x {:.2f}..{:.2f}  y {:.2f}..{:.2f}".format(
             x0, x1, y0, y1))
         return roi
+
+    def _feather_roi(self, roi):
+        """把二值的嘴部 ROI 变成**羽化版**（uint8 0..255）—— 蒙版裁剪用。
+
+        为什么：ROI 是二值的（0/255），直接拿它裁蒙版
+        （``alpha *= roi/255``）等于在 ROI 的边界上**一刀切** ⇒ 成片嘴缘留一条
+        **阶梯状硬边**（蒙版本身的阈值台阶 + ROI 的锯齿边叠在一起）⇒ 用户说的
+        「嘴唇有贴图错误」（典型现场：下唇右下角一个方方正正的切口贴着下巴）。
+
+        羽化之后边界是软过渡 ⇒ 硬边消失；而且蒙版在 ROI 外围是渐隐的，
+        不会把 ROI 外面的东西整块贴回来 ⇒ 下巴反而更干净。
+
+        ``WDNAI_AVATAR_ROI_FEATHER=0`` ⇒ 回到旧的硬裁行为（留作 A/B 对照）。
+        """
+        cv2 = self.cv2
+        np = self.np
+        if roi is None:
+            return None
+        sigma = float(self.mouth_roi_feather)
+        if sigma <= 0:
+            return roi
+        soft = cv2.GaussianBlur(roi.astype(np.float32), (0, 0), sigma)
+        # ⚠️ **不要再把 ROI 内部的像素拉回 255** —— 那等于把边界重新变回硬边。
+        # 高斯模糊的天然形态就是「内部 ≈255、边界渐变、外部 →0」，正是要的。
+        return np.clip(soft, 0, 255).astype(np.uint8)
 
     def _color_gain_sources(self):
         """增益图的**分子** —— 逐帧产出「实拍原图」（RGB，size×size）。
@@ -1374,14 +1420,18 @@ class Renderer:
             w = cv2.GaussianBlur(w, (self.mouth_blur, self.mouth_blur),
                                  self.mouth_sigma)
         alpha = (np.clip(w, 0.0, 1.0) * 255.0).astype(np.uint8)
-        if self.mouth_roi is not None:
-            # **嘴部 ROI 硬约束** —— 蒙版不许越出嘴部区域。
+        if self.mouth_roi_soft is not None:
+            # **嘴部 ROI 约束** —— 蒙版不许越出嘴部区域。
             #
             # 没有这一层，AdaIN 调制带来的「整张脸都跟着变」（下颌被画亮、
             # 下颌轮廓重画）会通过差分蒙版漏到下巴上；而官方参考帧是**另一段
             # 视频**，它那个版本的下颌带一圈硬亮边，贴过去就是「下巴发白」。
+            #
+            # ⚠️ **用羽化版，别用二值版** —— 二值 ROI 直接相乘等于在嘴缘
+            # **一刀切** ⇒ 成片上留一条阶梯状硬边（下唇右下角一个方方正正的
+            # 切口）⇒ 用户说的「嘴唇有贴图错误」。见 ``MOUTH_ROI_FEATHER``。
             alpha = (alpha.astype(np.float32)
-                     * (self.mouth_roi.astype(np.float32) / 255.0)).astype(np.uint8)
+                     * (self.mouth_roi_soft.astype(np.float32) / 255.0)).astype(np.uint8)
         if self.mouth_min_area > 0:
             alpha = self._drop_small_blobs(alpha)
         return alpha
