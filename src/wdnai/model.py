@@ -91,8 +91,13 @@ class ModelSpec:
     #: 裁剪尺寸、decoder 的输入分辨率与输出帧尺寸。384 是当前生产档位。
     avatar_render_size: int = 384
     #: 是否启用「照片色彩校正」—— 把模型重绘的嘴部调回实拍风格
-    #: （增益图 = 实拍参考帧 / 模型中性重绘，逐通道对数域高斯平滑后
+    #: （增益图 = **同源实拍图** / 模型中性重绘，逐通道对数域高斯平滑后
     #: 钳在 [0.55, 1.8]）。关掉它嘴部会出现明显的「假牙竖条」伪影。
+    #:
+    #: ⚠️ 增益图的**分子必须是同源的**（同源 bg 裁剪），不能拿官方
+    #: ``ref_frames/`` —— 那套素材嘴是张开的，而中性基准的嘴是闭合的，
+    #: 嘴部逐像素比值会变成「张嘴 ÷ 闭嘴」的垃圾（绿牙 + 品红唇）。
+    #: 见 :mod:`wdnai.avatar.renderer` 的 ``COLOR_CORR_SRC_DEFAULT``。
     avatar_color_correction: bool = True
 
     # ---- Depth Anything V3: three-stage (local → global → head) export ----

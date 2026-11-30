@@ -226,15 +226,44 @@ MOUTH_MIN_AREA_DEFAULT = 400
 #: 怎么校正
 #: ==========
 #:
-#: 实拍参考帧 ``ref`` 和模型中性重绘 ``neu`` 是**同一帧、同一个隐特征**
-#: 的两种渲染（后者是模型的"画法"）。两者的比值就是"模型风格 → 实拍风格"
+#: 实拍图 ``src`` 和模型中性重绘 ``neu`` 的比值就是"模型风格 → 实拍风格"
 #: 的**增益图**：
 #:
-#:     gain = ref / neu          （逐通道，对数域做高斯平滑）
+#:     gain = src / neu          （逐通道，对数域做高斯平滑）
 #:     校正后 = 生成图 × gain
 #:
 #: 用生成图乘同一张增益图，等于把模型的画法替换成实拍的画法，而**嘴型
 #: 形状保留**（增益图是静态的，跟嘴型参数无关）。
+#:
+#: ⚠️⚠️ **分子必须和分母的「嘴部状态」一致** —— 这是踩过的最贵的一个坑。
+#:
+#: 分母 ``neu`` 是用**中性嘴型参数**解出来的 ⇒ 嘴是**闭合**的。
+#: 官方 ``ref_frames/`` 里的参考帧嘴是**张开/说话**的（另一次拍摄）。
+#: 拿这两张做逐像素比值，嘴部算出来的其实是
+#: 「**张开嘴的像素 ÷ 闭合嘴的像素**」——
+#:
+#: * 牙齿区：白牙 ÷ 唇色暗 ⇒ 比值离谱 ⇒ 牙齿被校正成**黄绿色**；
+#: * 唇区：唇 ÷ 口腔暗 ⇒ 唇被压成**过饱和的品红**；
+#: * 下颌边缘：两边亮度差大 ⇒ 一圈**亮晕**。
+#:
+#: 实测（形象 P17CcHqX4clKDXK3O_iFMR8A，嘴部 ROI 内均值 BGR）：
+#:
+#: ==================  ====================  ============
+#: 源                  嘴部状态              ROI 内 BGR
+#: ==================  ====================  ============
+#: 官方 ``ref_frames``  张开（露齿、口腔暗）  [181, 92, 79]
+#: 同源 bg 裁剪         闭合                  [202, 116, 100]
+#: ``neu`` 中性基准     闭合                  [202, 112, 97]
+#: ==================  ====================  ============
+#:
+#: ⇒ 官方 ref ÷ neu 在嘴部是 R 0.82 / G 0.82 / B 0.90 的**乱比值**；
+#:   同源 bg 裁剪 ÷ neu 是 R 1.03 / G 1.03 / B 1.00 的**正常校正**。
+#:
+#: 所以增益图默认用**同源 bg 裁剪**当分子（``bg``）；``ref`` 保留旧行为
+#: 供 A/B 对照。**中性基准 ``neu`` 不动** —— 它必须和推理用的隐特征同源
+#: （否则嘴部蒙版会跑偏，见 ``_mouth_alpha``）。
+#:
+#: 环境变量：``WDNAI_AVATAR_COLOR_CORR_SRC``（``bg`` / ``ref``）。
 #:
 #: 实测（显示尺度下的嘴部高频能量，越低越不"碎"）：
 #:
@@ -255,6 +284,18 @@ MOUTH_MIN_AREA_DEFAULT = 400
 COLOR_CORR_DEFAULT = 1
 COLOR_CORR_GAIN_LO_DEFAULT = 0.55
 COLOR_CORR_GAIN_HI_DEFAULT = 1.8
+#: 增益图分子用哪套源图：``bg`` = 同源背景裁剪（默认，嘴部状态与中性基准
+#: 一致）；``ref`` = 官方参考帧（旧行为，嘴部状态不一致 ⇒ 增益是垃圾）。
+COLOR_CORR_SRC_DEFAULT = "bg"
+#: 嘴部「状态一致性」判定阈值 —— 分子和分母在嘴部 ROI 内的最大通道差
+#: 均值超过它，就认为两张图的嘴部状态不一致（一张张嘴一张闭嘴），
+#: 此时嘴部不做逐像素校正（改用脸区中位增益）。
+#:
+#: 实测（18 个形象，嘴部 ROI 内「最大通道差」的中位数）：
+#: 同源 bg 裁剪 **7.5~23.1**（闭嘴 vs 闭嘴）、官方 ref **31.1~59.9**（张嘴 vs 闭嘴）
+#: ⇒ 阈值取两段之间的空档 **27**：bg 路径一个形象都不误判，
+#: ref 路径 18 个形象全部被兜底（回退时也不会出绿牙）。
+COLOR_CORR_MOUTH_STATE_MAX = 27.0
 
 #: **背景墙缝修补** —— 去掉背景视频里那条细竖线。
 #:
@@ -637,6 +678,15 @@ class Renderer:
                                    or COLOR_CORR_GAIN_HI_DEFAULT)
         self.color_corr_sigma = float(os.environ.get("WDNAI_AVATAR_COLOR_CORR_SIGMA")
                                       or (MOUTH_PREBLUR_SIGMA_DEFAULT / 2.0))
+        #: 增益图的**分子**用哪套源图 —— 见 ``COLOR_CORR_SRC_DEFAULT`` 的说明。
+        #: ``bg`` = 同源背景裁剪（嘴部状态与中性基准一致，默认）；
+        #: ``ref`` = 官方参考帧（旧行为）。
+        self.color_corr_src = (os.environ.get("WDNAI_AVATAR_COLOR_CORR_SRC")
+                               or COLOR_CORR_SRC_DEFAULT).strip().lower()
+        if self.color_corr_src not in ("bg", "ref"):
+            raise ValueError(
+                "WDNAI_AVATAR_COLOR_CORR_SRC 只支持 'bg' / 'ref'，当前是 {!r}".format(
+                    self.color_corr_src))
 
         # 参考帧 → 隐特征（一次算好，之后复用）
         #
@@ -670,8 +720,20 @@ class Renderer:
         #
         # 同源重裁当初是为了消「脸缘接缝」（decoder 输出贴回背景时对不齐）。
         # 但现在贴图走**嘴部蒙版**（只贴动的嘴部，保留背景清晰的脸），
-        # 接缝本来就小；而官方参考帧与 bg_video 是**同一段视频的邻近帧**
-        # （脸型/位置一致，只是表情不同），所以两者可以兼得。
+        # 接缝本来就小。
+        #
+        # ⚠️ 官方 ``ref_frames/`` 和 ``bg_video.mp4`` **不是同一段素材** ——
+        # 实测同号脸块 MAE：官方 7.2 vs 同源重裁 0.45（JPEG 噪声级），
+        # 官方那张的嘴是**张开/说话**的，背景视频里是**闭合**的。
+        #
+        # ⇒ 两套素材**各管一件事**，不能互相替代：
+        #
+        # * **隐特征（latent）** 用官方 ``ref_frames/`` —— 要的是「张嘴先验」
+        #   （见上面），嘴型幅度才推得开；
+        # * **增益图的分子** 用同源 bg 裁剪 —— 要的是「嘴部状态跟中性基准
+        #   一致」（都闭合），比值才不是垃圾（见 ``COLOR_CORR_SRC_DEFAULT``）。
+        #
+        # 换句话说：**参考帧来源只影响 latent，增益图来源单独选**。
         forced = (os.environ.get("WDNAI_AVATAR_REF_DIR") or "").strip()
         official_dir = avatar_dir / "ref_frames"
         bg_ref_dir = avatar_dir / "ref_frames_bg"
@@ -741,13 +803,14 @@ class Renderer:
         self.neu_tex = self._load_or_build_neutral(
             avatar_dir, neu_param, len(self.ref_latents))
 
-        # **照片色彩校正的增益图** —— 静态（每帧一张），加载时算好。
-        self.color_gain = self._build_color_gain()
-
         # **嘴部 ROI** —— 贴图蒙版的硬约束（见 ``MOUTH_ROI_DEFAULT`` 的说明）。
         #
         # 必须在参考帧和背景帧都就绪之后算：它比的是「参考帧 vs 同源背景裁剪」。
+        # 也要**排在增益图之前** —— 增益图的状态一致性自检要用这张蒙版。
         self.mouth_roi = self._build_mouth_roi() if self.mouth_roi_on else None
+
+        # **照片色彩校正的增益图** —— 静态（每帧一张），加载时算好。
+        self.color_gain = self._build_color_gain()
 
         log("渲染器就绪：{} 个参考帧（{}×{}），decoder=NPU，用时 {:.1f}s".format(
             len(self.ref_latents), self.size, self.size, time.time() - t0))
@@ -861,15 +924,49 @@ class Renderer:
             x0, x1, y0, y1))
         return roi
 
+    def _color_gain_sources(self):
+        """增益图的**分子** —— 逐帧产出「实拍原图」（RGB，size×size）。
+
+        默认是**同源背景裁剪**（``bg``）：它和中性基准 ``neu`` 的嘴部状态
+        一致（都闭合），逐像素比值才有意义 —— 见 ``COLOR_CORR_SRC_DEFAULT``。
+
+        ``ref`` 保留官方参考帧（旧行为）供 A/B 对照。
+
+        ⚠️ 这是**生成器**，不是列表 —— 一次只攥着一张（384×384×3 ≈ 442 KB）。
+        先把 150 张全攒成列表的话是 **66 MB**，而渲染器有 LRU 缓存
+        （默认同时留 2 个）⇒ 板子上白吃 132 MB。
+        """
+        cv2 = self.cv2
+        if self.color_corr_src == "ref":
+            for img in self.ref_src:
+                yield img
+            return
+        for i in range(len(self.neu_tex)):
+            if i >= len(self.bg_frames):
+                break
+            crop = self.bg_frames[i][self.y1:self.y2, self.x1:self.x2]
+            if crop.size == 0:
+                # face_box 越界 —— 退化成官方参考帧（异常素材才会走到）。
+                yield (self.ref_src[i] if i < len(self.ref_src)
+                       else np.zeros((self.size, self.size, 3), np.uint8))
+                continue
+            rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+            yield cv2.resize(rgb, (self.size, self.size),
+                             interpolation=cv2.INTER_LINEAR)
+
     def _build_color_gain(self) -> list:
         """算每帧的「模型风格 → 实拍风格」增益图。
 
-        ``gain = ref_src / neu_tex``（逐通道，对数域高斯平滑后 exp 回来），
+        ``gain = src / neu``（逐通道，对数域高斯平滑后 exp 回来），
         在**半分辨率**上算、uint8 量化存下来 —— 每帧只要把它双线性放大
         再乘到生成图上（~0.7 ms/帧）。
 
         增益钳在 ``[LO, HI]``：实拍和模型重绘在暗部差得很大，比值会爆，
         不钳的话暗部会被放大成噪点。
+
+        ⚠️ 分子 ``src`` 的**嘴部状态**必须和分母 ``neu`` 一致（都闭合）——
+        否则嘴部的比值是「张嘴 ÷ 闭嘴」的垃圾（绿牙、品红唇）。默认的
+        同源 bg 裁剪满足这一点；另有状态一致性自检兜底（见下面的判定）。
         """
         cv2 = self.cv2
         np = self.np
@@ -878,18 +975,55 @@ class Renderer:
         lo = self.color_corr_lo
         hi = self.color_corr_hi
         half = max(8, self.size // 2)
+        srcs = self._color_gain_sources()
+        # 嘴部 ROI（半分辨率）—— 状态一致性自检要用。
+        roi = None
+        if self.mouth_roi is not None:
+            roi = cv2.resize(self.mouth_roi, (half, half),
+                             interpolation=cv2.INTER_AREA) > 127
         out = []
-        for ref, neu in zip(self.ref_src, self.neu_tex):
-            r2 = cv2.resize(ref, (half, half), interpolation=cv2.INTER_AREA)
+        fixed = 0
+        for i, neu in enumerate(self.neu_tex):
+            src = next(srcs, None)
+            if src is None:
+                break
+            r2 = cv2.resize(src, (half, half), interpolation=cv2.INTER_AREA)
             n2 = cv2.resize(neu, (half, half), interpolation=cv2.INTER_AREA)
             lg = np.log((r2.astype(np.float32) + 8.0) / (n2.astype(np.float32) + 8.0))
             lg = cv2.GaussianBlur(lg, (0, 0), self.color_corr_sigma)
             g = np.clip(np.exp(lg), lo, hi)
+            if roi is not None and roi.any():
+                # **嘴部状态一致性自检** —— 分子和分母在嘴部应当是同一副
+                # 样子（都闭嘴）。差异大 ⇒ 状态不一致（分子嘴张着、分母嘴
+                # 闭着）⇒ 嘴部的比值是垃圾，不能用。
+                d = np.abs(r2.astype(np.int16) - n2.astype(np.int16)).max(axis=2)
+                if float(d[roi].mean()) > COLOR_CORR_MOUTH_STATE_MAX:
+                    g = self._fill_gain_mouth(g, roi)
+                    fixed += 1
             # 量化到 uint8：步长 (hi-lo)/255 ≈ 0.005，误差 0.25%，看不出来
             q = np.round((g - lo) * (255.0 / (hi - lo))).astype(np.uint8)
             out.append(q)
-        log("照片色彩校正：{} 张增益图（{}×{}），增益范围 [{}, {}]".format(
-            len(out), half, half, lo, hi))
+        if fixed:
+            log("照片色彩校正：{} 张增益图的嘴部状态与中性基准不一致，"
+                "已用脸区中位增益兜底".format(fixed))
+        log("照片色彩校正：{} 张增益图（{}×{}，源={}），增益范围 [{}, {}]".format(
+            len(out), half, half, self.color_corr_src, lo, hi))
+        return out
+
+    def _fill_gain_mouth(self, gain, roi):
+        """把嘴部 ROI 内的增益换成 ROI 外的**通道中位值**。
+
+        状态不一致时嘴部不做逐像素校正（增益=脸区中位）—— 宁可少校正，
+        也不能校正出一嘴绿牙。
+        """
+        np = self.np
+        out = gain.copy()
+        outside = ~roi
+        for c in range(gain.shape[2]):
+            vals = gain[:, :, c][outside]
+            if vals.size == 0:
+                continue
+            out[:, :, c][roi] = float(np.median(vals))
         return out
 
     def _color_correct(self, mouth, bg_id: int):
