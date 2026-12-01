@@ -136,28 +136,33 @@ BG_FRAME_COUNT = 150
 #:
 #: ⇒ 渲染时**跳过前导闭眼段**，只拿睁眼的帧当背景。
 #:
-#: ⚠️⚠️ **这里是人工逐帧确认的白名单，不是自动判据** —— 自动判据（眼带高频
-#: 能量 + Otsu 分簇）实测**不可靠**：
+#: ⚠️ **官方 demo 没有这一步**（它就是 ``frame_id % cnt`` 正向往返，前导闭眼段
+#: 照用）—— 但官方自带素材全程睁眼，从没暴露过这个问题。
 #:
-#: * ``P1-64Az`` 睁着眼却被判 39% 的帧「闭眼」（她的眼睛本来就细长，
-#:   高频能量低 ⇒ Otsu 把「眼型」当成了「闭眼」）；
-#: * ``P1Z8uu6`` 是个全程半睁的老年人，能量法判「前 88 帧闭眼」—— 全错。
-#:
-#: 18 个形象逐帧看过，**只有 2 个**真的前段闭眼。
-#:
-#: 环境变量：``WDNAI_AVATAR_EYE_KEEP``（默认 0 = 不跳过；1 = 按表跳过）、
-#: ``WDNAI_AVATAR_EYE_START``（强制指定起始帧号，覆盖本表）。
-#:
-#: ⚠️ **默认 0 —— 官方 demo 不跳过任何背景帧**（它就是 ``frame_id % cnt``
-#: 正向往返，前导闭眼段照用）。
-EYE_KEEP_DEFAULT = 0
 #: 形象 id → 起始 bg 帧号（这一帧之前的都不要）。
 #:
-#: * ``P12On91c``：帧 0~37 全闭，38 起半睁（用户报「眼睛都没睁开」的形象）。
-#: * ``P1CgOolwJwk``：帧 0~23 全闭，24 起半睁。
+#: ⚠️ **逐帧人工确认的**（18 个形象全帧看过，``/tmp/dh_pipe/eye_all_g*.jpg``）。
+#: 自动判据试过四种（能量+Otsu、限制脸的 x 范围、灰阶极差、模板相关），
+#: **全部不可靠** —— 细长眼型睁着眼会被判成闭眼（P1-64Az 误判率 39%），
+#: 头部运动/表情差异也会主导模板相关（P1Z8uu6 全程半睁被判 0~151 闭眼）。
+#:
+#: * ``P12On91c``：帧 0~71 **全闭**，72 起睁眼（帧 72 半睁、73+ 完全睁）。
+#:   这个形象的 ``preview.png``（界面里显示的那张）是**睁眼**的 ⇒ 素材没问题，
+#:   是渲染把开头这 72 帧闭眼用上了 ⇒ 成片看着「眼睛一直没睁开」。
+#: * ``P1CgOolwJwk``：帧 0~26 **全闭**，27 半睁、28+ 睁眼。
+#:
+#: ⇒ 只影响**背景帧的选取**，不影响 latent / 合成 / 校正（那些都按官方口径）。
+#: ⚠️ 这是整条链路里**唯一一处偏离官方**的地方 —— 官方代码没有任何眼睛逻辑
+#: （``lite_avatar.py`` 里搜不到 eye/blink/eyelid/pupil），它只是照用 bg 帧 0；
+#: 但官方自带的 sample 素材**全程睁眼**（``bg_video.mp4`` 与我们本地 sample
+#: 形象 md5 一致），所以官方从没暴露过这个问题。
+#:
+#: 环境变量：``WDNAI_AVATAR_EYE_KEEP``（默认 1 = 按表跳过；0 = 全用，等于官方）、
+#: ``WDNAI_AVATAR_EYE_START``（强制指定起始帧号，覆盖本表）。
+EYE_KEEP_DEFAULT = 1
 EYE_LEAD_CLOSED = {
-    "P12On91c_j8bghkq5ZUlXSsg": 38,
-    "P1CgOolwJwkGaZLu3BDN6S_w": 24,
+    "P12On91c_j8bghkq5ZUlXSsg": 72,
+    "P1CgOolwJwkGaZLu3BDN6S_w": 28,
 }
 
 #: 渲染流水线里 **CPU 后处理线程**与 NPU 解码之间的缓冲深度（帧）。
@@ -1019,7 +1024,17 @@ class Renderer:
         # ⚠️ **按序号取前 N 张**（官方口径）—— 官方 ``load_data`` 就是
         # ``for ii in range(bg_frame_cnt): ref_{ii:05d}.jpg``，推理时
         # ``ref_img_list[bg_frame_id]`` 按**位置**与背景帧配对。
-        ref_files = sorted(ref_dir.glob("ref_*.jpg"))[:self.bg_count]
+        #
+        # ⚠️⚠️ **跳过了前导闭眼段时，参考帧要同步偏移同样的帧数** ——
+        # 否则 ``ref[j]``（内容约等于 bg[j+δ]）配到的背景变成 bg[j+skip+δ]，
+        # 相对错位被放大 skip 帧 ⇒ decoder 画的脸型和背景的脸型对不上。
+        # 同步偏移后，相对错位 δ **保持不变**（和没跳过时一样）。
+        _skip = self.bg_keep[0] if self.bg_keep else 0
+        _all_ref = sorted(ref_dir.glob("ref_*.jpg"))
+        ref_files = _all_ref[_skip:_skip + self.bg_count]
+        if len(ref_files) < self.bg_count:
+            # 参考帧不够（素材不齐）⇒ 退回从头取。
+            ref_files = _all_ref[:self.bg_count]
         if not ref_files:
             raise RuntimeError(
                 "形象 {} 没有可用参考帧（{} 为空）—— 需要 bg_video.mp4 才能重裁同源参考帧".format(
@@ -1047,7 +1062,7 @@ class Renderer:
         self.roi_src: list = []
         if self.mouth_roi_on or self.mouth_mask or self.color_corr:
             if roi_dir != ref_dir:
-                roi_files = sorted(roi_dir.glob("ref_*.jpg"))[:self.bg_count]
+                roi_files = sorted(roi_dir.glob("ref_*.jpg"))[_skip:_skip + self.bg_count]
                 for path in roi_files:
                     img = cv2.imread(str(path))
                     if img is None:
@@ -1474,9 +1489,10 @@ class Renderer:
             n = 0
             for i, idx in enumerate(self.bg_keep):
                 crop = self.bg_frames[i][self.y1:self.y2, self.x1:self.x2]
-                # 编号 = 背景帧在 bg 列表里的**位置**（官方口径下参考帧按位置
-                # 与背景帧配对，见 ``load_data``）。
-                cv2.imwrite(str(out_dir / "ref_{:05d}.jpg".format(i)), crop,
+                # 编号 = 该帧在**原 bg 视频**里的序号 —— 加载时会按同样的
+                # 偏移量取（见 ``ref_files``），这样「参考帧 ↔ 背景帧」的
+                # 相对关系不会因跳过前导段而错位。
+                cv2.imwrite(str(out_dir / "ref_{:05d}.jpg".format(idx)), crop,
                             [int(cv2.IMWRITE_JPEG_QUALITY), 95])
                 n += 1
             log("形象 {}：同源参考帧缺失，已重裁 {} 张到 {}".format(
