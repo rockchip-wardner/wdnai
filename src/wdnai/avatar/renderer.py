@@ -251,7 +251,7 @@ EYE_LEAD_CLOSED = {
 #: **pixel-for-pixel identical** to the serial path (150/150 frames, max
 #: difference 0).
 #:
-#: Why 10 fps in the first place -- the per-frame cost breakdown:
+#: Why the output rate used to be so low -- the per-frame cost breakdown:
 #:
 #: ==============================  ========
 #: NPU decode (inputs_set + run)       63.1 ms
@@ -1798,6 +1798,34 @@ class Renderer:
             return index % self.bg_count
         return self.bg_count - 1 - index % self.bg_count
 
+    def _bg_index(self, out_index: int, step: float = 1.0) -> int:
+        """输出帧号 → 背景（参考）帧号，**换算到源帧单位**。
+
+        ⚠️ **为什么必须换算** —— 官方的做法是「param 索引 ii 配背景帧 ii」
+        （见官方 ``lite_avatar.py`` 的 ``handle()``：``frame_id = ii``），
+        两者在**同一条 30 fps 时间轴**上。
+
+        我们抽帧之后，嘴型参数是「每 ``step`` 个源帧取一个」⇒ 输出帧
+        ``k`` 的嘴型来自源帧 ``round(k * step)``；如果背景还按输出帧号取
+        （``_bg_frame_id(k)``），背景就只走了 1/``step`` 的速度 ⇒ **背景
+        （头的摆动）相对嘴型慢放** ⇒ 嘴在动、头在慢动作。
+
+        ⇒ 背景必须按**源帧单位**推进：``round(k * step)``。
+
+        ⚠️ ``step == 1``（不抽帧）时结果与老代码**逐帧相同** ⇒ 官方口径
+        回归不受影响。
+
+        ⚠️ **取整规则必须和抽帧那边一致** —— 都是「四舍五入」
+        （``int(x + 0.5)``），**不能**用 Python 内置 ``round()``（它是
+        banker's rounding：``.5`` 取偶数）⇒ 两边在 ``i*step`` 正好落在
+        ``.5`` 的帧上会差 1 个源帧 ⇒ 背景和嘴型对不上（实测 24 fps 下
+        460 帧里有 58 帧超差）。
+        """
+        step = float(step)
+        if step <= 1.0 + 1e-9:
+            return int(out_index)
+        return int(out_index * step + 0.5)
+
     def _mouth_alpha(self, mouth_rgb, bg_id: int):
         """**嘴部蒙版** —— 只贴"真的动了"的嘴部，其余保留背景原图。
 
@@ -2039,7 +2067,7 @@ class Renderer:
         return list(getattr(self, "decoders", None) or [self.npu])
 
     def _render_parallel(self, decoders, params256, total, start_index,
-                         progress_every):
+                         progress_every, step: float = 1.0):
         """多上下文并行解码 + 并行后处理 + **按序**写出。
 
         流水线
@@ -2087,7 +2115,7 @@ class Renderer:
                     i = take_index()
                     if i is None:
                         break
-                    bg_id = self._bg_frame_id(i + start_index)
+                    bg_id = self._bg_frame_id(self._bg_index(i + start_index, step))
                     mouth = self._decode(self.ref_latents[bg_id],
                                          params256[i:i + 1], npu=npu)
                     mouth = np.clip(np.asarray(mouth) / 2 + 0.5, 0, 1)
@@ -2173,7 +2201,7 @@ class Renderer:
         return written
 
     def render(self, params, out_dir: Path, progress_every: int = 5,
-               start_index: int = 0) -> int:
+               start_index: int = 0, step: float = 1.0) -> int:
         """嘴型参数 ``[T, 32]`` → 逐帧 JPEG。返回帧数。
 
         ``start_index``
@@ -2186,6 +2214,16 @@ class Renderer:
               上一段**继续乒乓循环，不能每段都从头开始（否则段边界画面会跳）。
 
             帧号和背景帧都用**全局**序号算，段内的嘴型参数索引不变。
+
+        ``step``
+            **抽帧步长**（源帧数 / 输出帧数）：``1`` = 不抽帧、``1.25`` =
+            24 fps、``2`` = 15 fps。
+
+            ⚠️ 它决定**背景帧怎么推进**：嘴型参数是「每 ``step`` 个源帧取
+            一个」，所以背景（头的摆动）也必须按**源帧单位**推进
+            （``_bg_index``）—— 否则背景会相对嘴型慢放 ``step`` 倍
+            （官方是 param 索引 ii 配背景帧 ii，见官方 ``lite_avatar.py``）。
+            ``step == 1`` 时与不传等价。
 
         流水线
         ======
@@ -2246,7 +2284,7 @@ class Renderer:
         # ---- GPU 合成路径：上下文不能跨线程，保持串行 ---- #
         if self.compositor is not None:
             for index in range(total):
-                bg_id = self._bg_frame_id(index + start_index)
+                bg_id = self._bg_frame_id(self._bg_index(index + start_index, step))
                 mouth = self._decode(self.ref_latents[bg_id],
                                      params256[index:index + 1])
                 mouth = np.clip(np.asarray(mouth) / 2 + 0.5, 0, 1)
@@ -2264,7 +2302,7 @@ class Renderer:
         decoders = self._parallel_decoders()
         if len(decoders) > 1:
             return self._render_parallel(decoders, params256, total,
-                                         start_index, progress_every)
+                                         start_index, progress_every, step)
 
         # ---- CPU 合成路径：后处理线程跟 NPU 解码重叠 ---- #
         work: "Queue" = Queue(maxsize=POST_QUEUE_DEPTH)
@@ -2292,7 +2330,7 @@ class Renderer:
         th.start()
         try:
             for index in range(total):
-                bg_id = self._bg_frame_id(index + start_index)
+                bg_id = self._bg_frame_id(self._bg_index(index + start_index, step))
                 mouth = self._decode(self.ref_latents[bg_id],
                                      params256[index:index + 1])
                 mouth = np.clip(np.asarray(mouth) / 2 + 0.5, 0, 1)

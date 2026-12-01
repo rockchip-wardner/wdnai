@@ -82,6 +82,39 @@ def _pcm_to_float32_mono(pcm: bytes, n_channels: int, sample_width: int) -> np.n
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+def _subsample_params(params: np.ndarray, step: float) -> np.ndarray:
+    """按步长抽嘴型参数（``step = 源帧率 / 输出帧率``）。
+
+    * ``step == 1`` ⇒ 原样返回；
+    * **整数**步长 ⇒ ``params[::step]``（老路，零拷贝视图）；
+    * **小数**步长 ⇒ 分数抽帧：第 ``i`` 个输出帧取源帧
+      ``round(i * step)``。
+
+    ⚠️ **为什么需要小数步长** —— 源是 30 fps，输出帧率要能取 15 / 24 / 30：
+    15 ⇒ step 2（整数），**24 ⇒ step 1.25（不是整数）**。取整规则用
+    「四舍五入」⇒ 输出帧 ``i`` 的时间是 ``i / 24`` 秒，源帧索引
+    ``round(i * 1.25)`` ⇒ 两者严格对齐（误差 < 半帧 = 17 ms）。
+
+    代价：30 → 24 不是整数比 ⇒ 帧间距不均匀（1、2、1、1、1、2…），
+    平均 1.25 帧 ⇒ 观感上是稳定的 24 fps。
+    """
+    step = float(step)
+    if step <= 1.0 + 1e-9 or params.shape[0] == 0:
+        return params
+    if abs(step - round(step)) < 1e-9:
+        return params[::int(round(step))]
+    n = int(params.shape[0])
+    idx: List[int] = []
+    i = 0
+    while True:
+        j = int(i * step + 0.5)
+        if j >= n:
+            break
+        idx.append(j)
+        i += 1
+    return params[np.asarray(idx, dtype=np.intp)]
+
+
 def smooth_mouth_params(params: np.ndarray) -> np.ndarray:
     """嘴型参数低通平滑。
 
@@ -379,9 +412,13 @@ class AvatarBackend:
         ``avatar_id``
             **必填** —— 用哪个形象的素材（``<模型目录>/avatars/<id>/``）。
         ``fps``
-            输出帧率（默认 30）。
+            **源**帧率（嘴型参数的时间分辨率，默认 30）。
         ``stride``
-            隔帧渲染（渲染跟不上时省时间）。默认 1。
+            抽帧步长 = ``源帧率 / 输出帧率``。默认 1（即 30 fps 输出）。
+
+            ⚠️ **可以是小数** —— 输出帧率不是 30 的约数时用它做分数抽帧：
+            ``1.25`` ⇒ 24 fps（每 1.25 个源帧取 1 个），
+            ``2`` ⇒ 15 fps。整数步长仍然是 ``params[::stride]`` 那条老路。
         ``progress``
             可选的进度回调 ``callable(dict)``。
         ``tail_pad``
@@ -397,7 +434,7 @@ class AvatarBackend:
                 "avatar_render 需要 avatar_id —— 数字人没有默认形象，"
                 "必须显式指定用哪个形象的素材")
         fps = int(overrides.pop("fps", 30) or 30)
-        stride = max(1, int(overrides.pop("stride", 1) or 1))
+        stride = max(1.0, float(overrides.pop("stride", 1) or 1))
         on_progress = overrides.pop("progress", None)
         #: 帧输出目录（可选）。给了的话**帧直接落在这个目录里**，
         #: 调用方可以在渲染**进行中**就去读 —— 首帧不用等整段渲完。
@@ -468,7 +505,7 @@ class AvatarBackend:
         renderer = self._renderer(avatar_dir, on_progress=on_progress)
         # stride 在**切参数**时做（渲染器只管按给定的参数出帧）——
         # 与原引擎的 op_render 一致。
-        render_params = params[::stride] if stride > 1 else params
+        render_params = _subsample_params(params, stride)
 
         try:
             if out_dir:
@@ -478,12 +515,12 @@ class AvatarBackend:
                 target = Path(out_dir)
                 target.mkdir(parents=True, exist_ok=True)
                 count = renderer.render(render_params, target,
-                                        start_index=frame_offset)
+                                        start_index=frame_offset, step=stride)
                 frames: List[bytes] = []
             else:
                 with tempfile.TemporaryDirectory(prefix="avatar-frames-") as td:
                     out_dir = Path(td)
-                    count = renderer.render(render_params, out_dir)
+                    count = renderer.render(render_params, out_dir, step=stride)
                     frames = []
                     for i in range(count):
                         p = out_dir / ("{:05d}.jpg".format(i))
@@ -511,7 +548,7 @@ class AvatarBackend:
         summary: Dict[str, Any] = {
             "avatar_id": avatar_id,
             "frame_count": n_frames,
-            "fps": fps // stride if stride else fps,
+            "fps": int(round(fps / stride)) if stride else fps,
             "stride": stride,
             "duration_s": info.get("duration_s", 0.0),
             "width": width,
