@@ -121,6 +121,9 @@ class AvatarBackend:
                 "avatar 后端需要 spec.avatar_model_dir —— 用 "
                 "SystemLanguageModel.lite_avatar() 造 spec")
         self._mouth = None  # 嘴型模型 NPU（懒加载）
+        #: **渲染中标志** —— ``release()`` 不能在渲染跑着的时候释放素材
+        #: （worker 正在读那些 latent / 背景帧 ⇒ 踩已释放的内存）。
+        self._rendering = False
 
     # ------------------------------------------------------------------ #
     # 懒加载的部件
@@ -175,8 +178,19 @@ class AvatarBackend:
         if warm_id:
             avatar_dir = self._model_dir / "avatars" / warm_id
             if avatar_dir.is_dir():
-                _try("decoder/参考帧({})".format(warm_id),
-                     lambda: self._renderer(avatar_dir))
+                def _warm_decoder():
+                    from ..avatar.renderer import release_renderer  # noqa: PLC0415
+
+                    r = self._renderer(avatar_dir)
+                    # ⚠️ 预热完**立刻释放素材** —— 嵌入式设备内存很贵，一个
+                    # 渲染器的素材（latent + 背景帧 + 参考图）就要 **1.6 GB**，
+                    # 不能为了预热就一直挂在 worker 里。
+                    #
+                    # NPU 上下文（~37 MB/个）**还回上下文池** ⇒ 预热仍然有效：
+                    # 下次作业直接复用，省掉 rknn_init（3 个上下文 ~1.6 s）。
+                    release_renderer(r)
+
+                _try("decoder/参考帧({})".format(warm_id), _warm_decoder)
             else:
                 log.warning("avatar warmup: 形象目录不存在 %s", avatar_dir)
 
@@ -375,6 +389,7 @@ class AvatarBackend:
             才传 ``False`` —— 每段都补尾巴会让帧号跟音频对不齐。
         """
         from ..avatar import features as feat_mod  # noqa: PLC0415
+        from ..avatar.renderer import release_renderer  # noqa: PLC0415
 
         avatar_id = str(overrides.pop("avatar_id", "") or "").strip()
         if not avatar_id:
@@ -400,6 +415,17 @@ class AvatarBackend:
         #: 分段渲染时**只有最后一段**才补尾巴 —— 每段都补的话，每段会多出
         #: ``TAIL_PAD`` 帧，帧号就跟音频对不齐了（段与段之间会累积漂移）。
         tail_pad = bool(overrides.pop("tail_pad", True))
+        #: **渲完这一段之后把渲染器释放掉**（默认否）。
+        #:
+        #: ⚠️ **嵌入式设备内存很贵** —— 一个渲染器要占 1.5 GB（latent
+        #: 885 MB + 背景帧 649 MB + 参考图 66 MB）+ 3 个 NPU 上下文
+        #: （~111 MB）⇒ 作业之间挂着它没法接受。
+        #:
+        #: ⇒ 宿主在**最后一段**传 ``release_after=True`` ⇒ 作业一结束
+        #: 内存立刻还给系统。段与段之间**不**释放（同一作业要复用同一个
+        #: 渲染器 —— 重建一次要 2.7 s,一个 20 s 的作业有 3 段,重建 3 次
+        #: 就白扔 8 s）。
+        release_after = bool(overrides.pop("release_after", False))
 
         model_dir = self._model_dir
         avatar_dir = model_dir / "avatars" / avatar_id
@@ -410,26 +436,32 @@ class AvatarBackend:
         t_all = time.time()
 
         # ---- ① 特征（fbank + encoder 都在 NPU） ---- #
-        wav = _pcm_to_float32_mono(pcm_bytes, n_channels, sample_width)
-        info = feat_mod.extract_features(wav, sample_rate)
-        au = info["au"]
-        silence_scale = info.get("silence_scale")
+        self._rendering = True
+        try:
+            wav = _pcm_to_float32_mono(pcm_bytes, n_channels, sample_width)
+            info = feat_mod.extract_features(wav, sample_rate)
+            au = info["au"]
+            silence_scale = info.get("silence_scale")
 
-        # ---- ② 嘴型参数（NPU） ---- #
-        t0 = time.time()
-        params = self._infer_mouth(au)
-        mouth_ms = int((time.time() - t0) * 1000)
+            # ---- ② 嘴型参数（NPU） ---- #
+            t0 = time.time()
+            params = self._infer_mouth(au)
+            mouth_ms = int((time.time() - t0) * 1000)
 
-        # ---- ③ 静音回中性 + 尾巴淡出 ---- #
-        neutral = self._neutral_pose(avatar_dir)
-        params = self._apply_silence(params, neutral, silence_scale)
-        if tail_pad:
-            params = self._pad_tail(params, neutral)
+            # ---- ③ 静音回中性 + 尾巴淡出 ---- #
+            neutral = self._neutral_pose(avatar_dir)
+            params = self._apply_silence(params, neutral, silence_scale)
+            if tail_pad:
+                params = self._pad_tail(params, neutral)
 
-        # ---- ④ 低通平滑 ---- #
-        t0 = time.time()
-        params = smooth_mouth_params(params)
-        smooth_ms = int((time.time() - t0) * 1000)
+            # ---- ④ 低通平滑 ---- #
+            t0 = time.time()
+            params = smooth_mouth_params(params)
+            smooth_ms = int((time.time() - t0) * 1000)
+        except Exception:
+            # 渲染没跑起来 ⇒ 别把「渲染中」标志挂住（否则之后永远不释放）。
+            self._rendering = False
+            raise
 
         # ---- ⑤ 渲染 ---- #
         t0 = time.time()
@@ -438,29 +470,40 @@ class AvatarBackend:
         # 与原引擎的 op_render 一致。
         render_params = params[::stride] if stride > 1 else params
 
-        if out_dir:
-            # 帧直接写进调用方给的目录 —— 调用方能在渲染过程中读到半截成果。
-            # 这条路**不回收附件**：帧已经在盘上，再走一遍
-            # /dev/shm 传回主进程纯属浪费（136 帧 ≈ 8 MB）。
-            target = Path(out_dir)
-            target.mkdir(parents=True, exist_ok=True)
-            count = renderer.render(render_params, target,
-                                    start_index=frame_offset)
-            frames: List[bytes] = []
-        else:
-            with tempfile.TemporaryDirectory(prefix="avatar-frames-") as td:
-                out_dir = Path(td)
-                count = renderer.render(render_params, out_dir)
-                frames = []
-                for i in range(count):
-                    p = out_dir / ("{:05d}.jpg".format(i))
-                    if not p.is_file():
-                        break
-                    frames.append(p.read_bytes())
+        try:
+            if out_dir:
+                # 帧直接写进调用方给的目录 —— 调用方能在渲染过程中读到半截成果。
+                # 这条路**不回收附件**：帧已经在盘上，再走一遍
+                # /dev/shm 传回主进程纯属浪费（136 帧 ≈ 8 MB）。
+                target = Path(out_dir)
+                target.mkdir(parents=True, exist_ok=True)
+                count = renderer.render(render_params, target,
+                                        start_index=frame_offset)
+                frames: List[bytes] = []
+            else:
+                with tempfile.TemporaryDirectory(prefix="avatar-frames-") as td:
+                    out_dir = Path(td)
+                    count = renderer.render(render_params, out_dir)
+                    frames = []
+                    for i in range(count):
+                        p = out_dir / ("{:05d}.jpg".format(i))
+                        if not p.is_file():
+                            break
+                        frames.append(p.read_bytes())
+        finally:
+            # 渲染结束（无论成功失败）⇒ 不再是「渲染中」。
+            self._rendering = False
+            # ⚠️ **无缓存模式**：渲染器不留在内存里 ⇒ 作业一结束就把
+            # NPU 上下文和那 1.5 GB 的素材（latent / 背景帧）还给系统。
+            # 嵌入式设备内存很贵，作业之间挂着 1.5 GB 没法接受。
+            #
+            # 宽度/高度/后端名**先取出来** —— 释放后渲染器就空了。
+            width = int(getattr(renderer, "frame_width", 0) or 0)
+            height = int(getattr(renderer, "frame_height", 0) or 0)
+            decoder_backend = renderer.decoder_backend
+            if release_after:
+                release_renderer(renderer)
         render_ms = int((time.time() - t0) * 1000)
-
-        width = int(getattr(renderer, "frame_width", 0) or 0)
-        height = int(getattr(renderer, "frame_height", 0) or 0)
 
         # 帧数：走 out_dir 时帧在盘上（不在附件里），走附件时数附件。
         n_frames = len(frames) if frames else count
@@ -473,7 +516,7 @@ class AvatarBackend:
             "duration_s": info.get("duration_s", 0.0),
             "width": width,
             "height": height,
-            "decoder_backend": renderer.decoder_backend,
+            "decoder_backend": decoder_backend,
             "features_ms": int(info.get("features_ms", 0)),
             "mouth_ms": mouth_ms,
             "smooth_ms": smooth_ms,
@@ -496,6 +539,27 @@ class AvatarBackend:
     # ------------------------------------------------------------------ #
     # 生命周期
     # ------------------------------------------------------------------ #
+    def release(self) -> Dict[str, Any]:
+        """把缓存里的**渲染器素材**全丢掉（作业收尾时调用）。
+
+        为什么需要它：作业**正常结束**时宿主在最后一段传
+        ``release_after=True``，渲染器就地释放；但**异常收尾**（用户按停、
+        TTS 失败、RPC 超时）时那一段并没有 ``release_after`` ⇒ 渲染器会留在
+        缓存里，**1.6 GB 的素材**（latent 885 MB + 背景帧 649 MB + 参考图
+        66 MB）一直占着 ⇒ 嵌入式设备上这没法接受。
+
+        嵌入式设备内存很贵 ⇒ 作业之间不该常驻素材。NPU 上下文**不丢**
+        （还回池子，~37 MB/个），下次作业还能省 ~1.6 s 的 ``rknn_init``。
+        """
+        from ..avatar.renderer import release_all_renderers  # noqa: PLC0415
+
+        if self._rendering:
+            # ⚠️ 渲染正在跑 —— 现在释放会让 worker 读到**已释放**的内存
+            # （latent / 背景帧）⇒ 段错误 / 画面花。跳过，让调用方稍后再试。
+            return {"released": 0, "skipped": "渲染中"}
+        n = release_all_renderers()
+        return {"released": n}
+
     def run_text(self, prompt: str, **overrides: Any) -> Tuple[str, List[Attachment]]:
         """**不支持** —— 数字人后端只吃音频。
 

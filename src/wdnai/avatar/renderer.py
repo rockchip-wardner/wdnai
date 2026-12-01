@@ -95,11 +95,71 @@ from .bs_proj import BsProj
 from .encoder import RefFrameEncoder
 
 #: 渲染器缓存上限（个数）。可用 ``WDNAI_AVATAR_RENDER_CACHE`` 调。
-RENDER_CACHE_SIZE = max(1, int(os.environ.get("WDNAI_AVATAR_RENDER_CACHE") or 2))
+#:
+#: ⚠️ **默认 1，而且这个「1」不是常驻的** —— 嵌入式设备内存很贵,一个渲染器
+#: 要占 **1.5 GB**（latent 885 MB + 背景帧 649 MB + 参考图 66 MB）+
+#: 3 个 NPU 上下文（~111 MB）。
+#:
+#: ⇒ 宿主在作业的**最后一段**传 ``release_after=True`` ⇒ 作业一结束渲染器
+#: 就被释放,内存立刻还给系统 ⇒ **作业之间不常驻**。
+#:
+#: ⇒ 保留这 1 个是为了让**同一作业的多段**复用同一个渲染器 —— 重建一次
+#: 要 2.7 s（3 个 NPU 上下文 + 编 150 帧参考 + 解 150 帧背景视频）,一个
+#: 20 s 的作业有 3 段,每段重建就白扔 8 s。
+#:
+#: ⇒ 设成 ``0`` = 严格不缓存（每段都重建,只在极端缺内存时用）。
+RENDER_CACHE_SIZE = max(0, int(os.environ.get("WDNAI_AVATAR_RENDER_CACHE") or 1))
 
 #: 按形象目录缓存的渲染器（LRU）。渲染器比较占内存（参考帧隐特征 + 背景帧），
 #: 所以只留最近几个。
 _RENDERERS: "OrderedDict[str, Any]" = OrderedDict()
+
+#: **decoder NPU 上下文的池**（按形象 + 分辨率）。
+#:
+#: ⚠️ **嵌入式设备内存很贵** —— 真正占内存的是**素材**，不是上下文：
+#:
+#: ==========================  ==============
+#: 素材（latent + 背景帧 + 图）  **1.6 GB**/形象
+#: decoder NPU 上下文             ~37 MB/个
+#: ==========================  ==============
+#:
+#: ⇒ 作业之间**丢掉素材、留下上下文**：内存从 2.4 GB 掉到 ~111 MB，同时
+#: 下次作业**不用重建 RKNN 上下文**（3 个上下文 ~1.6 s）。
+#:
+#: 池大小 ``WDNAI_AVATAR_DECODER_POOL``（默认 1 个形象）。借出期间池里
+#: 没有它们 ⇒ 淘汰**不会**误杀正在用的上下文。
+_DECODER_POOL: "OrderedDict[str, list]" = OrderedDict()
+DECODER_POOL_SIZE = max(1, int(os.environ.get("WDNAI_AVATAR_DECODER_POOL") or 1))
+
+
+def _decoder_pool_key(avatar_dir: Any, size: int) -> str:
+    return "{}|{}".format(avatar_dir, size)
+
+
+def _take_decoders(avatar_dir: Any, size: int, count: int, factory) -> list:
+    """从池里**借** ``count`` 个 decoder 上下文（不够就现建）。"""
+    key = _decoder_pool_key(avatar_dir, size)
+    decs = list(_DECODER_POOL.pop(key, None) or [])
+    while len(decs) < count:
+        decs.append(factory())
+    return decs
+
+
+def _return_decoders(avatar_dir: Any, size: int, decoders: list) -> None:
+    """把 decoder 上下文**还回池子**（不销毁 —— 下次作业直接复用）。"""
+    if not decoders:
+        return
+    key = _decoder_pool_key(avatar_dir, size)
+    _DECODER_POOL[key] = list(decoders)
+    _DECODER_POOL.move_to_end(key)
+    while len(_DECODER_POOL) > DECODER_POOL_SIZE:
+        old_key, old = _DECODER_POOL.popitem(last=False)
+        for dec in old:
+            try:
+                dec.release()
+            except Exception:  # noqa: BLE001 —— 清理路径
+                log("关闭 decoder NPU 异常", exc_info=True)
+        log("decoder 上下文池淘汰: {}".format(old_key))
 
 
 def log(msg: str) -> None:
@@ -116,6 +176,14 @@ def close_all_renderers() -> None:
         except Exception:  # noqa: BLE001 —— 清理路径尽力而为
             pass
         _RENDERERS.pop(key, None)
+    # 上下文池里的也一起销毁 —— 进程要退出了。
+    for key, decs in list(_DECODER_POOL.items()):
+        for dec in decs:
+            try:
+                dec.release()
+            except Exception:  # noqa: BLE001 —— 清理路径尽力而为
+                pass
+        _DECODER_POOL.pop(key, None)
 
 
 #: **中性基准缓存的实现版本标记**。
@@ -1121,25 +1189,19 @@ class Renderer:
         #
         # ⚠️ 放在最后加载：前面任何一步失败都不会留下悬空的 NPU 上下文
         # （``__init__`` 抛异常时没人会来调 ``close()``）。
-        self.npu = self._load_npu(avatar_dir)
-
         # **Parallel decoding** -- extra RKNN contexts, one per NPU core.
         # See ``DEC_THREADS_DEFAULT``.
+        #
+        # The contexts come from the pool first: they are cheap (~37 MB each)
+        # compared with the material (1.6 GB), and reusing them saves ~1.6 s
+        # of ``rknn_init`` per job. See ``_take_decoders``.
         self.dec_threads = max(1, int(os.environ.get("WDNAI_AVATAR_DEC_THREADS")
                                      or DEC_THREADS_DEFAULT))
-        self.decoders = [self.npu]
-        try:
-            for _ in range(max(0, self.dec_threads - 1)):
-                self.decoders.append(self._load_npu(avatar_dir))
-        except Exception:
-            # Half-built contexts must not be left dangling.
-            for dec in self.decoders:
-                try:
-                    dec.release()
-                except Exception:  # noqa: BLE001 -- cleanup path
-                    pass
-            self.decoders = []
-            raise
+        self.decoders = _take_decoders(
+            avatar_dir, self.size, self.dec_threads,
+            lambda: self._load_npu(avatar_dir),
+        )
+        self.npu = self.decoders[0]
 
         # **中性基准** —— 每个背景帧用中性嘴型解一次，缓存下来。
         #
@@ -1684,25 +1746,33 @@ class Renderer:
         """decoder 后端 —— 只有 ``npu`` 这一个取值。"""
         return "npu"
 
-    def close(self) -> None:
-        """释放渲染器占的资源（NPU 上下文、线程池）。
+    def close(self, keep_decoders: bool = False) -> None:
+        """释放渲染器占的资源（NPU 上下文、GPU 合成器、素材）。
 
         渲染器被 LRU 淘汰时调用 —— 不释放的话 NPU 上下文会一直挂着。
+
+        ⚠️ **素材也一起放掉**（latent / 背景帧 / 参考图,合起来 1.5 GB）。
+        嵌入式设备内存很贵,无缓存模式下这是唯一的回收点 ⇒ 必须真的
+        清掉引用,不能只置空容器。
+
+        ``keep_decoders=True``
+            **不销毁** NPU 上下文 —— 调用方会把它们还回上下文池
+            （素材 1.6 GB 该丢,上下文 37 MB/个 可以留,还能省掉下次
+            重建的 ~1.6 s）。
         """
-        # ``decoders[0]`` **就是** ``self.npu`` —— 一起在这里释放，
-        # 别把同一个上下文释放两遍。
         decoders = list(getattr(self, "decoders", None) or [])
-        self.decoders = []
         if self.npu is not None and self.npu not in decoders:
             decoders.append(self.npu)
-        for dec in decoders:
-            if dec is None:
-                continue
-            try:
-                dec.release()
-            except Exception:  # noqa: BLE001 —— 清理路径
-                log("关闭 decoder NPU 异常", exc_info=True)
+        self.decoders = []
         self.npu = None
+        if not keep_decoders:
+            for dec in decoders:
+                if dec is None:
+                    continue
+                try:
+                    dec.release()
+                except Exception:  # noqa: BLE001 —— 清理路径
+                    log("关闭 decoder NPU 异常", exc_info=True)
         if getattr(self, "compositor", None) is not None:
             try:
                 self.compositor.close()
@@ -1713,6 +1783,14 @@ class Renderer:
                 log("关闭 GPU 合成器异常（进程退出期属正常）: {}".format(
                     type(exc).__name__))
             self.compositor = None
+        # ---- 大块素材：清引用 ⇒ numpy 立刻把内存还给系统 ----
+        for name in ("ref_latents", "bg_frames", "ref_src", "roi_src",
+                     "neu_tex", "roi_files"):
+            if hasattr(self, name):
+                try:
+                    setattr(self, name, [])
+                except Exception:  # noqa: BLE001 —— 清理路径
+                    pass
 
     def _bg_frame_id(self, index: int) -> int:
         """背景帧在正向 / 反向之间往返（原版行为）。"""
@@ -2260,15 +2338,92 @@ def load_renderer(avatar_dir: Path, size: int = 0,
             "形象素材缺失: {}（缺 {} —— 素材就绪的判据是 decoder 的 RKNN）".format(
                 avatar_dir, npu_name))
     renderer = Renderer(avatar_dir, size=size, on_progress=on_progress)
+    if RENDER_CACHE_SIZE <= 0:
+        # ⚠️ **无缓存模式** —— 不留在内存里。调用方必须在用完后调
+        # ``release_renderer``，否则 NPU 上下文 + 1.5 GB 素材就泄漏了。
+        return renderer
     _RENDERERS[key] = renderer
     while len(_RENDERERS) > RENDER_CACHE_SIZE:
         old_key, old = _RENDERERS.popitem(last=False)
-        try:
-            old.close()
-        except Exception:  # noqa: BLE001 —— 清理路径
-            log("释放渲染器异常: {}".format(old_key), exc_info=True)
+        # 淘汰也别销毁 NPU 上下文 —— 还回池子（嵌入式内存优化）。
+        release_renderer(old)
         log("渲染器缓存淘汰: {}".format(old_key))
     return renderer
 
 
-__all__ = ["Renderer", "load_renderer", "close_all_renderers", "log"]
+def _malloc_trim() -> None:
+    """把 glibc 堆里**已释放但没还给 OS** 的内存还给系统。
+
+    ⚠️ numpy 的大数组走 malloc ⇒ free 之后 glibc 常常**留在堆里**不还给
+    OS（默认 trim 阈值 128 KB，但 arena 里的空洞未必触发 trim）⇒ 实测
+    释放 1.1 GB 素材后 RSS 只掉了 838 MB,还有 ~270 MB 悬着。
+    ``malloc_trim(0)`` 强制回收。
+    """
+    try:
+        import ctypes  # noqa: PLC0415
+
+        libc = ctypes.CDLL("libc.so.6")
+        libc.malloc_trim(0)
+    except Exception:  # noqa: BLE001 —— 拿不到 libc 就算了,不影响正确性
+        pass
+
+
+def release_renderer(renderer: Any) -> None:
+    """释放渲染器：**素材丢掉、NPU 上下文还回池子**。
+
+    ⚠️ **嵌入式设备内存很贵** —— 真正占内存的是**素材**（latent 885 MB +
+    背景帧 649 MB + 参考图 66 MB ≈ **1.6 GB**/形象），NPU 上下文只有
+    ~37 MB/个 ⇒ **素材丢掉、上下文留着**：内存立刻还给系统，而下次作业
+    还能直接复用上下文（省 ~1.6 s 的 ``rknn_init``）。
+
+    ⚠️ 缓存开着（``WDNAI_AVATAR_RENDER_CACHE > 0``）时**不要**调这个 ——
+    那样等于把缓存里的渲染器提前踢掉。
+    """
+    if renderer is None:
+        return
+    key = str(getattr(renderer, "avatar_dir", "") or "")
+    if key and _RENDERERS.get(key) is renderer:
+        _RENDERERS.pop(key, None)
+    decoders = list(getattr(renderer, "decoders", None) or [])
+    try:
+        renderer.close(keep_decoders=True)
+    except Exception:  # noqa: BLE001 —— 清理路径
+        log("释放渲染器异常", exc_info=True)
+    if decoders:
+        _return_decoders(getattr(renderer, "avatar_dir", ""),
+                         int(getattr(renderer, "size", 0) or 0), decoders)
+    # glibc 可能把刚释放的内存留在堆里 ⇒ 强制还给 OS（嵌入式内存紧张）。
+    _malloc_trim()
+    log("释放渲染器: {}（素材已丢弃，NPU 上下文已还回池子）".format(
+        key or getattr(renderer, "avatar_dir", "?")))
+
+
+def release_all_renderers() -> int:
+    """释放**所有**缓存里的渲染器（素材丢掉、NPU 上下文还回池子）。
+
+    作业**正常结束**时用 ``release_after=True`` 就够了（就地释放，不用多
+    走一次 RPC）；但**异常收尾**（用户按停、TTS 失败、RPC 超时）时那一段
+    的 ``release_after`` 是 False ⇒ 渲染器会**留在缓存里**，1.6 GB 的素材
+    一直占着 ⇒ 宿主在作业收尾时调这个，把素材全丢掉。
+
+    ⚠️ NPU 上下文**不丢**（还回池子）—— 下次作业还能省 ~1.6 s 的
+    ``rknn_init``，代价只有 ~37 MB/个。
+
+    返回释放了几个渲染器。
+    """
+    n = 0
+    for _key, renderer in list(_RENDERERS.items()):
+        try:
+            release_renderer(renderer)
+            n += 1
+        except Exception:  # noqa: BLE001 —— 清理路径
+            log("批量释放渲染器异常", exc_info=True)
+    _malloc_trim()
+    if n:
+        log("批量释放渲染器: {} 个".format(n))
+    return n
+
+
+__all__ = ["Renderer", "load_renderer", "release_renderer",
+           "release_all_renderers", "close_all_renderers",
+           "log", "RENDER_CACHE_SIZE"]
