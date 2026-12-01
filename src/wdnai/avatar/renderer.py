@@ -36,6 +36,46 @@ decoder 本体早就在 NPU 上（``net_decode.rknn``），没动过。
 
 用 ``WDNAI_AVATAR_COMPOSITE`` 切换（``gpu`` / ``cpu``）。GPU 路径建不起来
 直接抛异常 —— **没有 CPU 兜底**。
+
+官方口径（2026-12-01 起对齐）
+=============================
+
+本实现**严格按官方开源 demo** ``/datasets/lite-avatar/lite_avatar.py``
+（HumanAIGC-Engineering/LiteAvatar）来，官方代码里的对应关系：
+
+===========================  ============================================
+官方 demo                    本实现
+===========================  ============================================
+``load_data`` 读            ``ref_frames/ref_%05d.jpg`` —— **官方**参考帧，
+``ref_frames/``             按序号取前 ``bg_frame_cnt`` 张
+``param2img`` 用            ``self.ref_latents[bg_frame_id]``
+``ref_img_list[bg_frame_id]``
+``merge_mouth_to_bg``        整张 decoder 输出 resize 到 face_box，
+                            按 ``merge_mask`` 混合（中心换脸、边缘留背景）
+``handle`` 里的              ``index % cnt`` 正向往返（ping-pong）
+``frame_id`` 往返``
+===========================  ============================================
+
+⚠️ **官方素材里 ``ref_frames/`` 与 ``bg_video.mp4`` 本就不是同源的**
+（实测官方 sample_data：帧号差 j−i 中位 +32，且没有任何一帧能对上）——
+官方就是拿「另一段素材的参考帧」当 latent 用的。我们本地 18 个形象的
+``bg_video.mp4`` / ``ref_frames/`` 与官方包 **md5 完全一致**。
+
+⇒ 2026-11-30 那条「latent 必须同源」的结论**已被官方代码推翻**。
+同理，下面这些**官方一概没有**的机制，现在默认全关，只留作 A/B 对照：
+
+============================  ===================================
+机制                          现状
+============================  ===================================
+嘴部 ROI 蒙版（只贴嘴）        ``WDNAI_AVATAR_MOUTH_MASK=0``（默认关）
+逐帧口腔 ROI                  ``WDNAI_AVATAR_MOUTH_CAVITY=0``（默认关）
+ROI 羽化                      随上面两个一起失效
+照片色彩校正（增益图）          ``WDNAI_AVATAR_COLOR_CORR=0``（默认关）
+跳过前导闭眼段                ``WDNAI_AVATAR_EYE_KEEP=0``（默认关）
+============================  ===================================
+
+⇒ 默认路径**不需要中性基准**（官方没有「中性解」这概念）⇒ 每个形象
+少 150 次 NPU 推理（384 档约 10 s）。
 """
 from __future__ import annotations
 
@@ -88,6 +128,38 @@ IMPL_VERSION = "np1"
 #: 参与渲染的背景帧 / 参考帧数量（原版 ``bg_frame_cnt=150`` 写死）
 BG_FRAME_COUNT = 150
 
+#: ---- 素材「前导闭眼段」 ---- #
+#:
+#: 官方素材的 ``bg_video.mp4`` 开头往往有一小段**人还没进入状态**的镜头 ——
+#: 眼睛闭着。⚠️ **眼睛不在 ``face_box`` 里**（脸框从鼻梁起）⇒ 渲染压根不碰
+#: 眼睛 ⇒ 用户看到的脸完全来自 bg 帧 ⇒ bg 帧闭眼 = 成片闭眼。
+#:
+#: ⇒ 渲染时**跳过前导闭眼段**，只拿睁眼的帧当背景。
+#:
+#: ⚠️⚠️ **这里是人工逐帧确认的白名单，不是自动判据** —— 自动判据（眼带高频
+#: 能量 + Otsu 分簇）实测**不可靠**：
+#:
+#: * ``P1-64Az`` 睁着眼却被判 39% 的帧「闭眼」（她的眼睛本来就细长，
+#:   高频能量低 ⇒ Otsu 把「眼型」当成了「闭眼」）；
+#: * ``P1Z8uu6`` 是个全程半睁的老年人，能量法判「前 88 帧闭眼」—— 全错。
+#:
+#: 18 个形象逐帧看过，**只有 2 个**真的前段闭眼。
+#:
+#: 环境变量：``WDNAI_AVATAR_EYE_KEEP``（默认 0 = 不跳过；1 = 按表跳过）、
+#: ``WDNAI_AVATAR_EYE_START``（强制指定起始帧号，覆盖本表）。
+#:
+#: ⚠️ **默认 0 —— 官方 demo 不跳过任何背景帧**（它就是 ``frame_id % cnt``
+#: 正向往返，前导闭眼段照用）。
+EYE_KEEP_DEFAULT = 0
+#: 形象 id → 起始 bg 帧号（这一帧之前的都不要）。
+#:
+#: * ``P12On91c``：帧 0~37 全闭，38 起半睁（用户报「眼睛都没睁开」的形象）。
+#: * ``P1CgOolwJwk``：帧 0~23 全闭，24 起半睁。
+EYE_LEAD_CLOSED = {
+    "P12On91c_j8bghkq5ZUlXSsg": 38,
+    "P1CgOolwJwkGaZLu3BDN6S_w": 24,
+}
+
 #: 渲染流水线里 **CPU 后处理线程**与 NPU 解码之间的缓冲深度（帧）。
 #:
 #: 深度 2 = 后处理线程手里最多有 2 帧待做。够深就不会让解码线程空等，
@@ -130,12 +202,14 @@ POST_QUEUE_DEPTH = max(1, int(os.environ.get("WDNAI_AVATAR_POST_QUEUE") or 2))
 #:
 #: ⚠️ 这些值在**渲染器构造时**读（不是 import 时）—— 引擎是常驻进程，
 #: 要能按实例改开关做 A/B。环境变量：
-#: ``WDNAI_AVATAR_MOUTH_MASK``（0 = 关，整张脸贴回，老行为）、
+#: ``WDNAI_AVATAR_MOUTH_MASK``（**默认 0** = 关 ⇒ 整张脸按 ``merge_mask``
+#: 替换，**官方 demo 的做法**；1 = 只贴嘴部）、
 #: ``WDNAI_AVATAR_MOUTH_MODE``（``blob`` / ``lp`` / ``thr``）、
 #: ``WDNAI_AVATAR_MOUTH_PREBLUR`` / ``_PREBLUR_SIGMA``（预低通 21 / 7）、
 #: ``WDNAI_AVATAR_MOUTH_DIFF_LO`` / ``_HI``（阈值 6 / 24）、
 #: ``WDNAI_AVATAR_MOUTH_BLOB_OPEN``（开运算核 9）、
 #: ``WDNAI_AVATAR_MOUTH_BLUR`` / ``_SIGMA``（蒙版羽化 21 / 6）。
+MOUTH_MASK_DEFAULT = 0
 MOUTH_MODE_DEFAULT = "blob"
 MOUTH_PREBLUR_DEFAULT = 21
 MOUTH_PREBLUR_SIGMA_DEFAULT = 7.0
@@ -180,7 +254,10 @@ MOUTH_MASK_SIGMA_DEFAULT = 6.0
 #: **离嘴部先验最近**的连通块 = 嘴，膨胀后当蒙版的硬约束。
 #:
 #: 环境变量：``WDNAI_AVATAR_MOUTH_ROI``（0 = 关，回到旧行为）。
-MOUTH_ROI_DEFAULT = 1
+#:
+#: ⚠️ **默认 0 —— 官方 demo 没有 ROI 蒙版**。官方是**整张脸**按 ``merge_mask``
+#: 混合替换（见 ``_compose``），不存在「只贴嘴部」这一说。
+MOUTH_ROI_DEFAULT = 0
 #: 信号阈值（灰阶）
 MOUTH_ROI_DIFF_T = 30
 #: 膨胀核（把嘴部块往外放一点，容得下嘴唇的活动范围）
@@ -198,6 +275,59 @@ MOUTH_ROI_DILATE = 9
 #: 下巴误差 2.11 → 2.02 → 1.95（羽化不会让蒙版漏到下巴，反而更干净）。
 #: 环境变量 ``WDNAI_AVATAR_ROI_FEATHER``，设 0 = 回到旧的硬裁行为。
 MOUTH_ROI_FEATHER = 6.0
+
+#: **口腔 ROI**（逐帧）—— 嘴部蒙版的**真正**形状来源。
+#:
+#: ⚠️⚠️ 这才是「双层嘴 / 上唇暗线 / 下唇暗斑 / 嘴巴张不开」的**共同根因**。
+#:
+#: 旧 ROI 来自「官方 ref（嘴张开） − bg 裁剪（嘴闭合）」的**差异块** ——
+#: 而这个差异里混着**下颌下移**（张嘴时下巴真的往下走）⇒ 差异块一路拖到下巴
+#: ⇒ 蒙版把**下巴**也贴上去 ⇒ decoder 重绘的下巴（偏暗 43 级）糊在实拍下巴上
+#: ⇒ **下唇下面一块硬边暗斑**。
+#:
+#: 同时差异块的**大小**取决于官方素材嘴张得多开 ⇒ 逐形象差很多：
+#: 官方素材嘴只微张的形象（P1-aEYb）差异块只有 51 px 高 ⇒ 只保留 10~13%
+#: 的运动响应（别的形象 30~50%）⇒ **张开的嘴被 ROI 剪掉 ⇒ 嘴巴张不开**。
+#:
+#: ⇒ 改用 **decoder 自己的口腔**当 ROI:「当前解比中性解突然变暗的地方」
+#: ——**同源、逐帧、精确** ⇒ 形状就是「嘴张开的那块」,不含下颌位移。
+#:
+#: 实测（嘴部误差 / 下巴误差最大值，同参数同背景帧）：
+#:
+#: ============  ===================  ==================
+#: 形象            旧 ROI              口腔 ROI
+#: ============  ===================  ==================
+#: P1-64Az        3.15 / 40           **0.77 / 0**
+#: P1-64Az(p55)   4.75 / 56           **1.13 / 0**
+#: P1-aEYb        1.23 / 0            **0.00 / 0**
+#: P12On91c       7.60 / 50           **6.58 / 40**
+#: ============  ===================  ==================
+#:
+#: 环境变量 ``WDNAI_AVATAR_MOUTH_CAVITY``（默认 0 = 关；1 = 启用旧的
+#: 「逐帧口腔 ROI」方案，留作 A/B 对照）。
+#:
+#: ⚠️ **官方 demo 没有 ROI 蒙版** —— 它整张脸按 ``merge_mask`` 替换。
+MOUTH_CAVITY_DEFAULT = 0
+#: 口腔判据：当前解灰度低于此值、且比中性解暗这么多 ⇒ 算「新出现的口腔」。
+MOUTH_CAVITY_DARK = 105
+MOUTH_CAVITY_DELTA = 22
+#: 口腔外扩多少（canvas 像素）—— 覆盖牙齿和下唇。
+MOUTH_CAVITY_DILATE = 13
+#: 口腔块的最小面积（canvas 像素）—— 太小的是零碎噪声。
+MOUTH_CAVITY_MIN_AREA = 120
+
+#: **已停用** —— 逐形象 latent 源覆盖。
+#:
+#: 2026-11-30 的结论是「bg 素材全程闭嘴的形象（同源 latent 先验偏闭嘴）⇒
+#: 嘴张不开 ⇒ 这类形象改用官方 ``ref_frames/``」。2026-12-01 拿到官方 demo
+#: 源码后这个前提被推翻：**官方一律用 ``ref_frames/``**，根本不存在
+#: 「同源 latent」这条路，也就不需要逐形象例外表。
+#:
+#: ⇒ 现在 latent 默认就是官方 ``ref_frames/``（见 ``__init__`` 里的
+#: ``WDNAI_AVATAR_LATENT_SRC``），本表**不再被任何代码使用**，留作记录。
+MOUTH_LATENT_OFFICIAL = {
+    "P1-aEYbtyyVpaMF2dSSpMxCw",
+}
 #: 嘴部先验（canvas 相对坐标）—— 18 个官方形象实测：嘴部中心 x 0.50 / y 0.54
 MOUTH_ROI_PRIOR_X = 0.50
 MOUTH_ROI_PRIOR_Y = 0.54
@@ -294,7 +424,11 @@ MOUTH_MIN_AREA_DEFAULT = 400
 #:
 #: 环境变量：``WDNAI_AVATAR_COLOR_CORR``（0 = 关）、
 #: ``WDNAI_AVATAR_COLOR_CORR_LO`` / ``_HI``（增益钳位 0.55 / 1.8）。
-COLOR_CORR_DEFAULT = 1
+#:
+#: ⚠️ **默认 0 —— 官方 demo 没有这一步**（见文件头的「官方口径」说明）。
+#: 增益图是我们自己加的（官方 ref 张着嘴、bg 闭嘴 ⇒ 逐像素比值失真 ⇒
+#: 「绿牙 / 品红唇」），但在官方口径（整脸替换）下不再需要。
+COLOR_CORR_DEFAULT = 0
 COLOR_CORR_GAIN_LO_DEFAULT = 0.55
 COLOR_CORR_GAIN_HI_DEFAULT = 1.8
 #: 增益图分子用哪套源图：``bg`` = 同源背景裁剪（默认，嘴部状态与中性基准
@@ -589,6 +723,16 @@ class Renderer:
         #: 帧输出目录（``render()`` 调用时设置）—— ``_write_frame`` 用它落盘。
         self._out_dir: Optional[Path] = None
 
+        # 嘴部区域 + 羽化蒙版
+        # ⚠️ **必须在背景帧之前读** —— 剔除闭眼帧要用人脸框的上边缘定位眼睛带。
+        y1, y2, x1, x2 = (int(v) for v in
+                          (avatar_dir / "face_box.txt").read_text().split())
+        self.y1, self.y2, self.x1, self.x2 = y1, y2, x1, x2
+
+        #: 剔除「闭眼」背景帧 —— 见 ``EYE_KEEP_DEFAULT``。
+        self.eye_keep_on = (os.environ.get("WDNAI_AVATAR_EYE_KEEP")
+                            or str(EYE_KEEP_DEFAULT)).strip() != "0"
+
         # 背景视频帧
         self.bg_frames: list = []
         cap = cv2.VideoCapture(str(avatar_dir / "bg_video.mp4"))
@@ -605,6 +749,20 @@ class Renderer:
         # 是 300 帧 —— 这里跟原版一样截到 150，渲染耗时和内存才跟其它形象一致。
         self.bg_count = min(BG_FRAME_COUNT, len(self.bg_frames))
         self.bg_frames = self.bg_frames[:self.bg_count]
+        #: 背景帧的**原始索引**（剔除闭眼帧后不再是 0..n-1 连续）——
+        #: 参考帧按这个索引取（``ref_frames_bg/ref_%05d.jpg`` 的编号 = bg 帧号）。
+        self.bg_keep: list = list(range(self.bg_count))
+        self.bg_keep_sig = "all"
+        if self.eye_keep_on:
+            start = self._eye_lead_closed(avatar_dir, self.bg_count)
+            if start > 0:
+                self.bg_keep = list(range(start, self.bg_count))
+                self.bg_frames = self.bg_frames[start:]
+                self.bg_count = len(self.bg_frames)
+                self.bg_keep_sig = hashlib.sha1(
+                    ",".join(str(i) for i in self.bg_keep).encode("utf-8")).hexdigest()[:8]
+                log("跳过前导闭眼段：保留 {}/{} 帧（原始索引 {}..{}）".format(
+                    self.bg_count, len(self.bg_keep), self.bg_keep[0], self.bg_keep[-1]))
         #: 输出帧的尺寸（背景帧的尺寸，1920×890）—— 调用方要拿它填
         #: VideoAttachment 的 width/height。
         self.frame_height = int(self.bg_frames[0].shape[0])
@@ -627,9 +785,7 @@ class Renderer:
                     " ".join("x{}-{}".format(a, b) for a, b in seams)))
 
         # 嘴部区域 + 羽化蒙版
-        y1, y2, x1, x2 = (int(v) for v in
-                          (avatar_dir / "face_box.txt").read_text().split())
-        self.y1, self.y2, self.x1, self.x2 = y1, y2, x1, x2
+        # ⚠️ **必须在背景帧之前读** —— 剔除闭眼帧要用人脸框的上边缘定位眼睛带。
         mask = (np.ones((y2 - y1, x2 - x1, 3)) * 255).astype(np.uint8)
         mask[10:-10, 10:-10, :] *= 0
         mask = cv2.GaussianBlur(mask, (21, 21), 15)
@@ -647,7 +803,8 @@ class Renderer:
             src_size=self.size, merge_mask=self.merge_mask)
 
         # 嘴部蒙版的参数（**构造时**读环境变量 —— 引擎常驻，要能按实例切）。
-        self.mouth_mask = (os.environ.get("WDNAI_AVATAR_MOUTH_MASK") or "1").strip() != "0"
+        self.mouth_mask = (os.environ.get("WDNAI_AVATAR_MOUTH_MASK")
+                           or str(MOUTH_MASK_DEFAULT)).strip() != "0"
         self.mouth_mode = (os.environ.get("WDNAI_AVATAR_MOUTH_MODE")
                            or MOUTH_MODE_DEFAULT).strip().lower()
         if self.mouth_mode not in ("blob", "lp", "thr"):
@@ -679,6 +836,17 @@ class Renderer:
         #: 嘴部 ROI 的**羽化半径**（σ，canvas 像素）—— 见 ``MOUTH_ROI_FEATHER``。
         self.mouth_roi_feather = float(os.environ.get("WDNAI_AVATAR_ROI_FEATHER")
                                        or MOUTH_ROI_FEATHER)
+        #: 逐帧「口腔 ROI」开关 —— 见 ``MOUTH_CAVITY_DEFAULT``。
+        self.mouth_cavity_on = (os.environ.get("WDNAI_AVATAR_MOUTH_CAVITY")
+                                or str(MOUTH_CAVITY_DEFAULT)).strip() != "0"
+        self.mouth_cavity_dark = int(os.environ.get("WDNAI_AVATAR_MOUTH_CAVITY_DARK")
+                                     or MOUTH_CAVITY_DARK)
+        self.mouth_cavity_delta = int(os.environ.get("WDNAI_AVATAR_MOUTH_CAVITY_DELTA")
+                                      or MOUTH_CAVITY_DELTA)
+        self.mouth_cavity_dilate = int(os.environ.get("WDNAI_AVATAR_MOUTH_CAVITY_DILATE")
+                                       or MOUTH_CAVITY_DILATE)
+        self.mouth_cavity_min_area = int(os.environ.get("WDNAI_AVATAR_MOUTH_CAVITY_MIN_AREA")
+                                         or MOUTH_CAVITY_MIN_AREA)
         #: 蒙版里小于这个面积的连通块直接丢掉（耳朵/鼻孔那种零碎响应）
         self.mouth_min_area = int(os.environ.get("WDNAI_AVATAR_MOUTH_MIN_AREA")
                                   or MOUTH_MIN_AREA_DEFAULT)
@@ -763,15 +931,17 @@ class Renderer:
         #
         # ⇒ 三套素材**各管一件事**，不能互相替代：
         #
-        # * **隐特征（latent）** 用**同源** ``ref_frames_bg/`` —— decoder 重绘的
-        #   嘴必须和背景帧的嘴**在同一个位置**，否则贴回去是「双层嘴」
-        #   （背景闭着的唇 + 贴图张开的唇，上下错开一截）。
-        #   实测 18 个形象：同源 latent 的纵向错位全部 ≤ 0.4 px，官方
-        #   ref 是 −0.1 ~ −5.7 px。
-        # * **嘴部 ROI 的定位** 用**官方** ``ref_frames/`` —— 它嘴是张开的，
-        #   「张嘴 vs 闭合」的差异能把嘴**找出来**。用同源图做定位等于自己
-        #   减自己（差异恒 0）⇒ ROI 退化成先验矩形 ⇒ 蒙版放行到下巴，
-        #   贴出一块方形亮斑。
+        # * **隐特征（latent）** 默认用**同源** ``ref_frames_bg/`` —— 几何最准
+        #   （错位 ≤ 0.4 px；官方 ref 是 −0.1 ~ −8.1 px）。
+        #   例外：bg 素材全程闭嘴的形象，同源 latent 的 AdaIN 先验偏「闭嘴」⇒
+        #   嘴型参数推不开 ⇒ 逐形象覆盖成官方（见 ``MOUTH_LATENT_OFFICIAL``）。
+        #   ⚠️ 旧结论「latent 必须同源，否则双层嘴」**曾经对过**（那时 ROI 是
+        #   「官方 ref − bg」的差异块，把下颌位移也圈进去了）。ROI 改成
+        #   **decoder 自己的口腔**之后，双层嘴的根因消失 —— 上唇暗线、
+        #   下唇硬边暗斑全部没有了。
+        # * **嘴部 ROI** 用 **decoder 自己的口腔**（逐帧，见
+        #   ``MOUTH_CAVITY_DEFAULT``）—— 静态的「官方 ref − bg」差异块只作
+        #   嘴没张开时的兜底。
         # * **增益图的分子** 用同源 bg 裁剪 —— 要的是「嘴部状态跟中性基准
         #   一致」（都闭合），比值才不是垃圾（见 ``COLOR_CORR_SRC_DEFAULT``）。
         #
@@ -781,8 +951,29 @@ class Renderer:
         bg_ref_dir = avatar_dir / "ref_frames_bg"
         have_official = official_dir.is_dir() and any(official_dir.glob("ref_*.jpg"))
 
-        # ---- latent 源：默认同源（几何对齐优先） ---- #
-        latent_src = (os.environ.get("WDNAI_AVATAR_LATENT_SRC") or "bg").strip().lower()
+        # ---- latent 源：默认**官方** ref_frames（官方口径） ---- #
+        #
+        # 官方 demo（``/datasets/lite-avatar/lite_avatar.py`` 的 ``load_data``）：
+        #
+        #     for ii in range(bg_frame_cnt):
+        #         img = cv2.imread(f'{data_dir}/ref_frames/ref_{ii:05d}.jpg')
+        #         self.ref_img_list.append(self.encoder(img))
+        #
+        # ⇒ **就是官方 ``ref_frames/``**，按序号取前 ``bg_frame_cnt`` 张，
+        # 推理时 ``ref_img_list[bg_frame_id]`` 与背景帧**按索引**配对。
+        #
+        # ⚠️ **官方素材里 ref_frames 与 bg_video 本就不是同源的**
+        # （实测官方 sample_data：j−i 中位 +32、最小平均差仍 25 级 ⇒ 找不出
+        # 任何一帧能对上）—— 官方就是拿「另一段素材的参考帧」当 latent 用的。
+        # 我们本地 18 个形象的 ``bg_video.mp4`` / ``ref_frames/`` 与官方包
+        # **md5 完全一致** ⇒ 之前怀疑的「素材被改过」可以排除。
+        #
+        # ⇒ 官方口径下 **latent = 官方 ref_frames**，不做同源替换。
+        #
+        # ``WDNAI_AVATAR_LATENT_SRC=bg`` 保留**同源重裁**（``ref_frames_bg/``）
+        # 作 A/B 对照 —— 那是 2026-11-30 的「latent 必须同源」结论所依赖的
+        # 路径，现在已被官方口径推翻。
+        latent_src = (os.environ.get("WDNAI_AVATAR_LATENT_SRC") or "ref").strip().lower()
         if forced:
             ref_dir = avatar_dir / forced
             ref_source = "forced:" + forced
@@ -797,7 +988,7 @@ class Renderer:
                 ref_dir = official_dir
                 ref_source = "official"
         else:
-            # 同源优先；没有就现生成一份（同源 = 从 bg_video 重裁）。
+            # 同源（A/B 对照用）；没有就现生成一份（同源 = 从 bg_video 重裁）。
             have_bg = bg_ref_dir.is_dir() and any(bg_ref_dir.glob("ref_*.jpg"))
             if not have_bg:
                 generated = self._gen_ref_frames_bg(avatar_dir, bg_ref_dir)
@@ -806,7 +997,6 @@ class Renderer:
                 ref_dir = bg_ref_dir
                 ref_source = "bg"
             elif have_official:
-                # 裁不出同源（异常素材）⇒ 回落官方。
                 ref_dir = official_dir
                 ref_source = "official"
             else:
@@ -826,6 +1016,9 @@ class Renderer:
         #: 参考帧来源 —— 参与中性基准缓存的 hash（换来源 ⇒ 缓存自动失效）。
         self.ref_source = ref_source
         log("参考帧来源：{}（{}）".format(ref_source, ref_dir.name))
+        # ⚠️ **按序号取前 N 张**（官方口径）—— 官方 ``load_data`` 就是
+        # ``for ii in range(bg_frame_cnt): ref_{ii:05d}.jpg``，推理时
+        # ``ref_img_list[bg_frame_id]`` 按**位置**与背景帧配对。
         ref_files = sorted(ref_dir.glob("ref_*.jpg"))[:self.bg_count]
         if not ref_files:
             raise RuntimeError(
@@ -846,25 +1039,27 @@ class Renderer:
 
         # ---- ROI 源的原图（嘴部定位用） ---- #
         #
-        # ⚠️ **必须和 latent 源解耦** —— ROI 的定位信号是「官方 ref（嘴张开）
-        # 与同源 bg 裁剪（嘴闭合）的差异」。latent 若也用同源，这两张图就是
-        # 同一批像素 ⇒ 差异恒 0 ⇒ ROI 退化成先验矩形 ⇒ 蒙版放行到下巴 ⇒
-        # 贴出一块方形亮斑。
+        # ⚠️ **官方口径下这一整套都不需要** —— 官方是整张脸按 ``merge_mask``
+        # 替换，没有嘴部 ROI、没有口腔 ROI、没有羽化。
+        # ⇒ 默认**不加载**（150 张 384² RGB = 66 MB 常驻，省掉）。
+        # 只有开了 ``WDNAI_AVATAR_MOUTH_ROI`` / ``WDNAI_AVATAR_MOUTH_MASK``
+        # 这类 A/B 对照开关时才构建。
         self.roi_src: list = []
-        if roi_dir != ref_dir:
-            roi_files = sorted(roi_dir.glob("ref_*.jpg"))[:self.bg_count]
-            for path in roi_files:
-                img = cv2.imread(str(path))
-                if img is None:
-                    continue
-                img = cv2.cvtColor(img[:, :, 0:3], cv2.COLOR_BGR2RGB)
-                self.roi_src.append(
-                    cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR))
-        if not self.roi_src:
-            # 没有独立的 ROI 源（或者它就是 latent 源）⇒ 退而用 latent 的原图。
-            self.roi_src = self.ref_src
-        else:
-            log("嘴部 ROI 定位源：{}（与 latent 源分开）".format(roi_dir.name))
+        if self.mouth_roi_on or self.mouth_mask or self.color_corr:
+            if roi_dir != ref_dir:
+                roi_files = sorted(roi_dir.glob("ref_*.jpg"))[:self.bg_count]
+                for path in roi_files:
+                    img = cv2.imread(str(path))
+                    if img is None:
+                        continue
+                    img = cv2.cvtColor(img[:, :, 0:3], cv2.COLOR_BGR2RGB)
+                    self.roi_src.append(
+                        cv2.resize(img, (self.size, self.size), interpolation=cv2.INTER_LINEAR))
+            if not self.roi_src:
+                # 没有独立的 ROI 源（或者它就是 latent 源）⇒ 退而用 latent 的原图。
+                self.roi_src = self.ref_src
+            else:
+                log("嘴部 ROI 定位源：{}（与 latent 源分开）".format(roi_dir.name))
 
         # decoder 的 NPU 后端 —— **唯一一条路**，加载失败直接抛异常。
         #
@@ -884,10 +1079,15 @@ class Renderer:
         # 命中缓存时加载只要 ~0.2 s，省掉 384 档那 10 秒。
         #
         # 常驻内存：150 张 256² RGB = 29 MB；150 张 384² RGB = 66 MB。
+        #
+        # ⚠️ **官方口径下完全不需要中性基准** —— 它只是「嘴部蒙版」和「增益图」
+        # 的输入，而这两样官方都没有 ⇒ 默认**不算**（省 150 次 NPU 推理，
+        # 384 档约 10 s/形象）。要跑 A/B 对照时才构建。
         self.neu_tex: list = []
-        neu_param = self.bs_proj(self.neutral.reshape(1, -1))
-        self.neu_tex = self._load_or_build_neutral(
-            avatar_dir, neu_param, len(self.ref_latents))
+        if self.mouth_mask or self.color_corr or self.mouth_cavity_on:
+            neu_param = self.bs_proj(self.neutral.reshape(1, -1))
+            self.neu_tex = self._load_or_build_neutral(
+                avatar_dir, neu_param, len(self.ref_latents))
 
         # **嘴部 ROI** —— 贴图蒙版的硬约束（见 ``MOUTH_ROI_DEFAULT`` 的说明）。
         #
@@ -898,10 +1098,38 @@ class Renderer:
         self.mouth_roi_soft = self._feather_roi(self.mouth_roi)
 
         # **照片色彩校正的增益图** —— 静态（每帧一张），加载时算好。
-        self.color_gain = self._build_color_gain()
+        # ⚠️ 默认关（官方无此步骤）。
+        self.color_gain = self._build_color_gain() if self.color_corr else []
 
         log("渲染器就绪：{} 个参考帧（{}×{}），decoder=NPU，用时 {:.1f}s".format(
             len(self.ref_latents), self.size, self.size, time.time() - t0))
+
+    def _eye_lead_closed(self, avatar_dir: Path, n_frames: int):
+        """跳过素材开头「人还没进入状态」的闭眼段 —— 返回起始帧号。
+
+        查 ``EYE_LEAD_CLOSED`` 白名单（人工逐帧确认过的），或环境变量
+        ``WDNAI_AVATAR_EYE_START`` 强制指定。没有就返回 0（= 不用跳）。
+        """
+        forced = (os.environ.get("WDNAI_AVATAR_EYE_START") or "").strip()
+        if forced:
+            try:
+                start = max(0, int(forced))
+            except ValueError:
+                start = 0
+            if start:
+                log("形象 {}：按环境变量从第 {} 帧开始取背景".format(
+                    avatar_dir.name, start))
+                return min(start, max(0, n_frames - 1))
+            return 0
+        start = EYE_LEAD_CLOSED.get(avatar_dir.name, 0)
+        if not start:
+            return 0
+        if start >= n_frames:
+            log("形象 {}：前导闭眼段起点 {} 超出素材帧数 {} —— 忽略".format(
+                avatar_dir.name, start, n_frames))
+            return 0
+        log("形象 {}：跳过前 {} 帧（前导闭眼段）".format(avatar_dir.name, start))
+        return start
 
     def _build_mouth_roi(self):
         """算嘴部 ROI 蒙版（canvas 尺寸 uint8 0/255）—— 没有就返回 None。
@@ -1015,6 +1243,71 @@ class Renderer:
         log("嘴部 ROI：使用先验矩形 x {:.2f}..{:.2f}  y {:.2f}..{:.2f}".format(
             x0, x1, y0, y1))
         return roi
+
+    def _cavity_roi(self, mouth_rgb, bg_id):
+        """**逐帧的嘴部 ROI** —— decoder 自己「刚张开的口腔」。
+
+        判据:当前解里**比中性解突然变暗**的那块 —— 那就是嘴巴张开露出的口腔。
+        ⇒ **同源**(同一份 latent)、**逐帧**、**精确**。
+
+        为什么必须用它(而不是「官方 ref − bg」的差异块):
+        * 差异块里混着**下颌下移**(张嘴时下巴真的往下走)⇒ 一路拖到下巴 ⇒
+          蒙版把下巴也贴上去 ⇒ **下唇下面一块硬边暗斑**;
+        * 差异块的**大小**取决于官方素材嘴张得多开 ⇒ 官方素材嘴只微张的形象
+          差异块很小 ⇒ 把张开的嘴整个剪掉 ⇒ **嘴巴张不开**。
+
+        返回羽化后的 ROI(uint8 0..255);嘴没张开(找不到口腔)时返回 ``None``
+        —— 调用方回落到静态 ROI。
+        """
+        cv2 = self.cv2
+        np = self.np
+        if bg_id >= len(self.neu_tex):
+            return None
+        gc = cv2.cvtColor(mouth_rgb, cv2.COLOR_RGB2GRAY).astype(np.int16)
+        gn = cv2.cvtColor(self.neu_tex[bg_id], cv2.COLOR_RGB2GRAY).astype(np.int16)
+        cav = ((gc < self.mouth_cavity_dark)
+               & (gn > gc + self.mouth_cavity_delta)).astype(np.uint8)
+        cav = cv2.morphologyEx(cav, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+        cav = cv2.morphologyEx(cav, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        ncc, lab, st, cent = cv2.connectedComponentsWithStats(cav, 8)
+        if ncc <= 1:
+            return None
+        # ⚠️⚠️ **必须在先验带里挑块** —— 不能直接取最大块。
+        #
+        # 口腔判据是「当前解比中性解突然变暗」。decoder 是**重绘**模型,嘴型参数
+        # 变了它会把**胡须/下颌的阴影也重绘一版** —— 官方 latent 下这一版的胡须
+        # 常常比中性解暗 22 级以上、灰阶 < 105 ⇒ **胡须阴影被误判成口腔**。
+        #
+        # 实测(P1-aEYb 官方 latent)：好帧的口腔块在 y 151..189(质心 0.44 ✓),
+        # 坏帧的「口腔」块在 y 288..358(质心 0.84 ✗)—— 蒙版于是盖到**下巴**,
+        # 把 decoder 重绘的胡须贴回去 ⇒ 下颌一块暗斑(chin Δ −2.3)。
+        #
+        # 先验带(``MOUTH_ROI_BAND_*``)就是 18 个形象实测的嘴部位置范围,和
+        # ``_build_mouth_roi`` 用的是同一道门 —— 下颌/脖子/背景一律出局。
+        size = self.size
+        best = 0
+        best_area = 0
+        for k in range(1, ncc):
+            area = int(st[k, cv2.CC_STAT_AREA])
+            if area < self.mouth_cavity_min_area:
+                continue
+            cx = cent[k][0] / size
+            cy = cent[k][1] / size
+            if not (MOUTH_ROI_BAND_X0 <= cx <= MOUTH_ROI_BAND_X1):
+                continue
+            if not (MOUTH_ROI_BAND_Y0 <= cy <= MOUTH_ROI_BAND_Y1):
+                continue
+            if area > best_area:
+                best = k
+                best_area = area
+        if best == 0:
+            # 带里没有口腔(嘴没张开,或者判据全被胡须噪声占了)⇒ 回落静态 ROI。
+            return None
+        block = (lab == best).astype(np.uint8) * 255
+        if self.mouth_cavity_dilate > 0:
+            k = self.mouth_cavity_dilate
+            block = cv2.dilate(block, np.ones((k, k), np.uint8))
+        return self._feather_roi(block)
 
     def _feather_roi(self, roi):
         """把二值的嘴部 ROI 变成**羽化版**（uint8 0..255）—— 蒙版裁剪用。
@@ -1179,8 +1472,10 @@ class Renderer:
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             n = 0
-            for i, frame in enumerate(self.bg_frames):
-                crop = frame[self.y1:self.y2, self.x1:self.x2]
+            for i, idx in enumerate(self.bg_keep):
+                crop = self.bg_frames[i][self.y1:self.y2, self.x1:self.x2]
+                # 编号 = 背景帧在 bg 列表里的**位置**（官方口径下参考帧按位置
+                # 与背景帧配对，见 ``load_data``）。
                 cv2.imwrite(str(out_dir / "ref_{:05d}.jpg".format(i)), crop,
                             [int(cv2.IMWRITE_JPEG_QUALITY), 95])
                 n += 1
@@ -1216,8 +1511,8 @@ class Renderer:
         否则基准和当前帧的隐特征不对应，嘴部蒙版整个跑偏。
         """
         tag = hashlib.sha1(
-            "{}|{}|{}".format(avatar_dir.resolve(), self.ref_source,
-                               self.size).encode("utf-8")).hexdigest()[:8]
+            "{}|{}|{}|{}".format(avatar_dir.resolve(), self.ref_source,
+                                 self.size, self.bg_keep_sig).encode("utf-8")).hexdigest()[:8]
         return (_cache_root() / "{}_{}".format(avatar_dir.name, tag)
                 / "neutral_{}_{}".format(self.size, IMPL_VERSION))
 
@@ -1420,18 +1715,23 @@ class Renderer:
             w = cv2.GaussianBlur(w, (self.mouth_blur, self.mouth_blur),
                                  self.mouth_sigma)
         alpha = (np.clip(w, 0.0, 1.0) * 255.0).astype(np.uint8)
-        if self.mouth_roi_soft is not None:
-            # **嘴部 ROI 约束** —— 蒙版不许越出嘴部区域。
-            #
-            # 没有这一层，AdaIN 调制带来的「整张脸都跟着变」（下颌被画亮、
-            # 下颌轮廓重画）会通过差分蒙版漏到下巴上；而官方参考帧是**另一段
-            # 视频**，它那个版本的下颌带一圈硬亮边，贴过去就是「下巴发白」。
-            #
-            # ⚠️ **用羽化版，别用二值版** —— 二值 ROI 直接相乘等于在嘴缘
-            # **一刀切** ⇒ 成片上留一条阶梯状硬边（下唇右下角一个方方正正的
-            # 切口）⇒ 用户说的「嘴唇有贴图错误」。见 ``MOUTH_ROI_FEATHER``。
+        # **嘴部 ROI 约束** —— 蒙版不许越出嘴部区域。
+        #
+        # 优先用**逐帧的口腔 ROI**(decoder 自己刚张开的口腔)—— 同源、精确,
+        # 不含下颌位移 ⇒ 不会把下巴贴上去,也不会把张开的嘴剪掉。
+        # 嘴没张开时回落静态 ROI(官方 ref − bg 的差异块)。
+        #
+        # ⚠️ **用羽化版,别用二值版** —— 二值 ROI 直接相乘等于在嘴缘
+        # **一刀切** ⇒ 成片上留一条阶梯状硬边 ⇒ 用户说的「嘴唇有贴图错误」。
+        # 见 ``MOUTH_ROI_FEATHER``。
+        roi_soft = None
+        if self.mouth_cavity_on:
+            roi_soft = self._cavity_roi(mouth_rgb, bg_id)
+        if roi_soft is None:
+            roi_soft = self.mouth_roi_soft
+        if roi_soft is not None:
             alpha = (alpha.astype(np.float32)
-                     * (self.mouth_roi_soft.astype(np.float32) / 255.0)).astype(np.uint8)
+                     * (roi_soft.astype(np.float32) / 255.0)).astype(np.uint8)
         if self.mouth_min_area > 0:
             alpha = self._drop_small_blobs(alpha)
         return alpha

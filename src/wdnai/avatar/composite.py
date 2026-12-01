@@ -55,11 +55,15 @@ LOG = logging.getLogger("apps.digital_human.gpu_composite")
 #: 合成后端。``gpu`` = wdnav 离屏 OpenGL；``cpu`` = cv2 贴图。
 #: 可用 ``WDNAI_AVATAR_COMPOSITE`` 覆盖。
 COMPOSITE_BACKEND = (os.environ.get("WDNAI_AVATAR_COMPOSITE") or "gpu").strip().lower()
-
 #: GPU 缩放贴图的重建滤波。``catmull`` = 16 抽头 Catmull-Rom（锐）；
 #: ``bilinear`` = GL_LINEAR。可用 ``WDNAI_AVATAR_COMPOSITE_FILTER`` 覆盖。
+#:
+#: ⚠️ **默认 bilinear —— 官方口径**。官方 demo 用
+#: ``cv2.resize(mouth_image, (x2-x1, y2-y1))``（默认 INTER_LINEAR）把
+#: decoder 输出放大到 face_box，再按 ``merge_mask`` 混合。Catmull-Rom 是我们
+#: 自己加的锐化手段，与官方不一致。
 COMPOSITE_FILTER = (
-    os.environ.get("WDNAI_AVATAR_COMPOSITE_FILTER") or "catmull").strip().lower()
+    os.environ.get("WDNAI_AVATAR_COMPOSITE_FILTER") or "bilinear").strip().lower()
 
 #: 合成一次的最长等待（秒）。DMA-BUF 回读偶尔会被调度拖延，给足余量。
 COMPOSITE_TIMEOUT = float(os.environ.get("WDNAI_AVATAR_COMPOSITE_TIMEOUT") or 10.0)
@@ -76,7 +80,12 @@ COMPOSITE_TIMEOUT = float(os.environ.get("WDNAI_AVATAR_COMPOSITE_TIMEOUT") or 10
 #: 实测（生产形象 643×425 face_box，接缝环 = face_box 边框内外 14 px 带）：
 #: 同源参考帧下 p99 6.9~7.8、max 30~37；开边缘自适应后 max 30→27、37→29，
 #: 脸部内部完全不受影响（着色器只在羽化带里改 alpha）。设 0 = 关。
-SEAM_GAIN = float(os.environ.get("WDNAI_AVATAR_SEAM_GAIN") or 0.5)
+#:
+#: ⚠️ **默认 0（关）—— 官方口径**：官方 demo 只有一次朴素的
+#: ``mouth * (1 - merge_mask) + bg * merge_mask``，没有任何边缘自适应。
+#: 官方素材的 ref_frames 与 bg 视频**不同源**（帧号差中位 +32），接缝确实
+#: 可能存在，但官方不处理 —— 与官方保持一致优先。
+SEAM_GAIN = float(os.environ.get("WDNAI_AVATAR_SEAM_GAIN") or 0.0)
 SEAM_ALPHA = float(os.environ.get("WDNAI_AVATAR_SEAM_ALPHA") or 1.0)
 
 #: **贴图增强**（在 wdnav 的 OpenGL 着色器里做，CPU 不参与）。
@@ -114,8 +123,12 @@ SEAM_ALPHA = float(os.environ.get("WDNAI_AVATAR_SEAM_ALPHA") or 1.0)
 #! 「边界梯度Δ」= 羽化带内成片的空间梯度 − 背景的空间梯度。**负值**说明
 #: 贴图比背景还平滑（没有在蒙版边界留下色阶环）；生产配置下依然为负 ✓。
 #: 「过冲像素」= 贴图区被推到 >250 的像素数（白边/振铃）—— 全部为 0 ✓。
-PASTE_SAT = float(os.environ.get("WDNAI_AVATAR_PASTE_SAT") or 1.05)
-PASTE_SHARPEN = float(os.environ.get("WDNAI_AVATAR_PASTE_SHARPEN") or 0.8)
+#: ⚠️ **默认 1.0 / 0.0（= 全关）—— 官方口径**。官方 demo 直接把 decoder
+#: 输出 resize 后按 ``merge_mask`` 混合，**没有任何饱和度/锐化增强**。
+#: 下面记录的是我们（2026-11-30）自己加的增强及其调参依据 ——
+#: 要恢复那些效果，把两个环境变量设回去即可（1.05 / 0.8）。
+PASTE_SAT = float(os.environ.get("WDNAI_AVATAR_PASTE_SAT") or 1.0)
+PASTE_SHARPEN = float(os.environ.get("WDNAI_AVATAR_PASTE_SHARPEN") or 0.0)
 PASTE_SHARPEN_THRESH = float(os.environ.get("WDNAI_AVATAR_PASTE_SHARPEN_THRESH")
                               or 0.02)
 
