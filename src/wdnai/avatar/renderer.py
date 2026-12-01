@@ -165,6 +165,47 @@ EYE_LEAD_CLOSED = {
     "P1CgOolwJwkGaZLu3BDN6S_w": 28,
 }
 
+#: **Parallel decoding: how many RKNN contexts.**
+#:
+#: The RK3588 NPU has **3 cores** -- each RKNN context occupies one core, so
+#: multiple contexts run genuinely in parallel (not threads contending for a
+#: single core). Measured on the board (P12On91c, 384, CPU compositing):
+#:
+#: ============  =========================
+#: contexts      throughput
+#: ============  =========================
+#: 1             13.5 fps (73.9 ms/frame)
+#: 2             31.3 fps
+#: 3             44.2 fps
+#: ============  =========================
+#:
+#: End to end (3 decoders + 2 post threads): **47.7 fps**, and the output is
+#: **pixel-for-pixel identical** to the serial path (150/150 frames, max
+#: difference 0).
+#:
+#: Why 10 fps in the first place -- the per-frame cost breakdown:
+#:
+#: ==============================  ========
+#: NPU decode (inputs_set + run)       63.1 ms
+#: 　of which pure model compute        34.0 ms
+#: 　of which runtime f32->quant         21.7 ms
+#: numeric post-processing                1.4 ms
+#: CPU compositing (resize + blend)     13.3 ms
+#: JPEG encode + write                   8.9 ms
+#: ==============================  ========
+#:
+#: The decode chain alone is 74 ms, so no amount of pipelining gets below
+#: 13.5 fps. The upstream README claims "30fps on only CPU devices" -- that
+#: means a **desktop x86 CPU**, and upstream runs pure float32 torch with no
+#: quantisation step at all, hence none of the 21.7 ms above.
+#:
+#: Env var: ``WDNAI_AVATAR_DEC_THREADS`` (default 3; 1 = back to serial).
+#:
+#: Note: the GPU offscreen compositor **cannot** be used concurrently (the
+#: EGL context is bound to its creating thread and the buffers are shared),
+#: so ``WDNAI_AVATAR_COMPOSITE=gpu`` falls back to the serial path.
+DEC_THREADS_DEFAULT = 3
+
 #: 渲染流水线里 **CPU 后处理线程**与 NPU 解码之间的缓冲深度（帧）。
 #:
 #: 深度 2 = 后处理线程手里最多有 2 帧待做。够深就不会让解码线程空等，
@@ -1082,6 +1123,24 @@ class Renderer:
         # （``__init__`` 抛异常时没人会来调 ``close()``）。
         self.npu = self._load_npu(avatar_dir)
 
+        # **Parallel decoding** -- extra RKNN contexts, one per NPU core.
+        # See ``DEC_THREADS_DEFAULT``.
+        self.dec_threads = max(1, int(os.environ.get("WDNAI_AVATAR_DEC_THREADS")
+                                     or DEC_THREADS_DEFAULT))
+        self.decoders = [self.npu]
+        try:
+            for _ in range(max(0, self.dec_threads - 1)):
+                self.decoders.append(self._load_npu(avatar_dir))
+        except Exception:
+            # Half-built contexts must not be left dangling.
+            for dec in self.decoders:
+                try:
+                    dec.release()
+                except Exception:  # noqa: BLE001 -- cleanup path
+                    pass
+            self.decoders = []
+            raise
+
         # **中性基准** —— 每个背景帧用中性嘴型解一次，缓存下来。
         #
         # 这是嘴部蒙版的**基准**：``|dec(当前参数) − dec(中性参数)|``
@@ -1630,12 +1689,20 @@ class Renderer:
 
         渲染器被 LRU 淘汰时调用 —— 不释放的话 NPU 上下文会一直挂着。
         """
-        if self.npu is not None:
+        # ``decoders[0]`` **就是** ``self.npu`` —— 一起在这里释放，
+        # 别把同一个上下文释放两遍。
+        decoders = list(getattr(self, "decoders", None) or [])
+        self.decoders = []
+        if self.npu is not None and self.npu not in decoders:
+            decoders.append(self.npu)
+        for dec in decoders:
+            if dec is None:
+                continue
             try:
-                self.npu.release()
+                dec.release()
             except Exception:  # noqa: BLE001 —— 清理路径
                 log("关闭 decoder NPU 异常", exc_info=True)
-            self.npu = None
+        self.npu = None
         if getattr(self, "compositor", None) is not None:
             try:
                 self.compositor.close()
@@ -1772,16 +1839,20 @@ class Renderer:
             return alpha
         return alpha * keep[lab].astype(np.uint8)
 
-    def _decode(self, latents, param256):
+    def _decode(self, latents, param256, npu=None):
         """跑一次 decoder，返回 ``(1,3,H,W)`` float32。
 
         ``latents`` 是 NHWC 的 numpy 列表（``[s0,s1,s2,s3]``），
         ``param256`` 是 AdaIN 调制信号 ``(1,256)``。
 
+        ``npu`` 指定用哪个上下文 —— 并行解码时每个线程用自己的上下文
+        （= 一个 NPU 核）；不给就用主上下文。
+
         ⚠️ **只有 NPU 一条路** —— 推理失败直接抛异常，不回退 CPU。
         """
         np = self.np
-        return self.npu.infer({
+        npu = npu if npu is not None else self.npu
+        return npu.infer({
             "input": latents[3], "param": param256,
             "skip": latents[2], "skip2": latents[1], "skip3": latents[0],
         })
@@ -1845,21 +1916,183 @@ class Renderer:
             + region.astype(np.float32) * (1.0 - w)).astype(np.uint8)
         return full
 
-    def _write_frame(self, index: int, full) -> None:
-        """把一帧写进 ``out_dir``。
+    def _encode_jpeg(self, full) -> bytes:
+        """整幅画面 → JPEG 字节。
+
+        跟 ``_write_frame`` 分开是为了让**编码**这一步能并行：并行解码
+        出来的帧是乱序的，编好的 JPEG 只有 ~20 KB，交给一个**按序写出器**
+        落盘就行（整幅画面 4 MB 穿队列太浪费带宽）。
+        """
+        cv2 = self.cv2
+        ok, buf = cv2.imencode(".jpg", full, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        if not ok:
+            raise RuntimeError("JPEG 编码失败")
+        return buf.tobytes()
+
+    def _write_jpeg(self, index: int, blob: bytes) -> None:
+        """把 JPEG 字节写进 ``out_dir``。
 
         **先写临时名再 rename** —— 写文件的过程中文件是半截的，而调用方
         （数字人卡片）会在渲染过程中**轮询这个目录**数帧数。半截的 JPEG
         被当成完整帧读走 ⇒ 浏览器拿到一张坏图。``os.replace`` 在同一
         文件系统上是原子的 ⇒ 目录里出现的永远是完整帧。
 
-        ⚠️ 临时名保留 ``.jpg`` 后缀 —— ``cv2.imwrite`` 靠扩展名判格式。
+        ⚠️ 临时名保留 ``.jpg`` 后缀 —— 调用方按 ``.jpg`` 后缀数帧。
         """
-        cv2 = self.cv2
         final = self._out_dir / "{:05d}.jpg".format(index)
         tmp = self._out_dir / "{:05d}.part.jpg".format(index)
-        cv2.imwrite(str(tmp), full, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        with open(str(tmp), "wb") as fh:
+            fh.write(blob)
         os.replace(str(tmp), str(final))
+
+    def _write_frame(self, index: int, full) -> None:
+        """把一帧写进 ``out_dir``（编码 + 落盘一步做完）。"""
+        self._write_jpeg(index, self._encode_jpeg(full))
+
+    def _parallel_decoders(self) -> list:
+        """这个渲染器能用上几个并行解码上下文。
+
+        ⚠️ **GPU 离屏合成器不能用并发** —— EGL 上下文绑在创建它的线程上，
+        而且 ``_bg_buf`` / ``_fg_buf`` 是共享缓冲，并发调用会串画面。
+        那种情况下退回单上下文串行路径。
+        """
+        if getattr(self, "compositor", None) is not None:
+            return [self.npu]
+        return list(getattr(self, "decoders", None) or [self.npu])
+
+    def _render_parallel(self, decoders, params256, total, start_index,
+                         progress_every):
+        """多上下文并行解码 + 并行后处理 + **按序**写出。
+
+        流水线
+        ======
+        ``N`` 个解码线程（各持一个 RKNN 上下文 = 一个 NPU 核）
+            → 解码队列
+        ``M`` 个后处理线程（CPU 合成 + JPEG 编码）
+            → 写出队列
+        1 个写出线程（**按帧号顺序**落盘）
+
+        ⚠️ **为什么必须按序写**：前端是按 ``/frame/{index}`` 取帧的，
+        目录里的帧数就是进度 —— 并行解码出来的帧是乱序的，直接落盘会
+        出现「目录里数到 7 帧、但第 6 帧还没写」的空洞，前端请求 6 号帧
+        就 404 了。写出器按帧号排序再落盘（缓冲通常只有 2~3 帧）。
+
+        ⚠️ 后处理只读共享状态（背景帧 / latent / merge_mask），不写 ——
+        并发安全。
+        """
+        n_dec = len(decoders)
+        n_post = 2 if n_dec >= 2 else 1
+
+        dec_q: "Queue" = Queue(maxsize=POST_QUEUE_DEPTH * 2)
+        out_q: "Queue" = Queue(maxsize=POST_QUEUE_DEPTH * 2)
+
+        plan_lock = threading.Lock()
+        cursor = [0]
+        state = {"written": 0, "error": None}
+        lock = threading.Lock()
+
+        def take_index():
+            with plan_lock:
+                i = cursor[0]
+                if i >= total:
+                    return None
+                cursor[0] = i + 1
+                return i
+
+        def decode_worker(slot):
+            npu = decoders[slot]
+            try:
+                while True:
+                    with lock:
+                        if state["error"] is not None:
+                            break
+                    i = take_index()
+                    if i is None:
+                        break
+                    bg_id = self._bg_frame_id(i + start_index)
+                    mouth = self._decode(self.ref_latents[bg_id],
+                                         params256[i:i + 1], npu=npu)
+                    mouth = np.clip(np.asarray(mouth) / 2 + 0.5, 0, 1)
+                    mouth = (mouth[0].transpose(1, 2, 0) * 255).astype(np.uint8)
+                    dec_q.put((i, bg_id, mouth))
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    state["error"] = exc
+
+        def post_worker():
+            try:
+                while True:
+                    with lock:
+                        if state["error"] is not None:
+                            break
+                    item = dec_q.get()
+                    if item is None:
+                        break
+                    i, bg_id, mouth = item
+                    blob = self._encode_jpeg(self._compose(bg_id, mouth))
+                    out_q.put((i, blob))
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    state["error"] = exc
+
+        def writer():
+            pending = {}
+            nxt = 0
+            try:
+                while True:
+                    item = out_q.get()
+                    if item is None:
+                        break
+                    i, blob = item
+                    pending[i] = blob
+                    while nxt in pending:
+                        self._write_jpeg(nxt + start_index, pending.pop(nxt))
+                        with lock:
+                            state["written"] += 1
+                            written = state["written"]
+                        if progress_every and written % progress_every == 0:
+                            self._emit_progress({"count": written,
+                                                 "total": total})
+                        nxt += 1
+                for k in sorted(pending):
+                    self._write_jpeg(k + start_index, pending[k])
+                    with lock:
+                        state["written"] += 1
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    state["error"] = exc
+
+        posts = [threading.Thread(target=post_worker, name="avatar-post",
+                                  daemon=True) for _ in range(n_post)]
+        decs = [threading.Thread(target=decode_worker, args=(i,),
+                                 name="avatar-dec", daemon=True)
+                for i in range(n_dec)]
+        wr = threading.Thread(target=writer, name="avatar-write", daemon=True)
+
+        for t in posts:
+            t.start()
+        wr.start()
+        for t in decs:
+            t.start()
+        for t in decs:
+            t.join()
+        # 解码全部结束 → 通知后处理收尾
+        for _ in range(n_post):
+            dec_q.put(None)
+        for t in posts:
+            t.join()
+        # 后处理全部结束 → 队列里的帧已经都在里面了，这时才通知写出器收尾
+        out_q.put(None)
+        wr.join()
+
+        with lock:
+            err = state["error"]
+            written = state["written"]
+        if err is not None:
+            raise err
+        if progress_every:
+            self._emit_progress({"count": written, "total": total})
+        return written
 
     def render(self, params, out_dir: Path, progress_every: int = 5,
                start_index: int = 0) -> int:
@@ -1948,6 +2181,12 @@ class Renderer:
             if progress_every:
                 self._emit_progress({"count": count, "total": total})
             return count
+
+        # ---- parallel decode path: several RKNN contexts = several NPU cores ---- #
+        decoders = self._parallel_decoders()
+        if len(decoders) > 1:
+            return self._render_parallel(decoders, params256, total,
+                                         start_index, progress_every)
 
         # ---- CPU 合成路径：后处理线程跟 NPU 解码重叠 ---- #
         work: "Queue" = Queue(maxsize=POST_QUEUE_DEPTH)
