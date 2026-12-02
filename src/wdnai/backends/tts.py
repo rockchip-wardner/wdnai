@@ -723,6 +723,33 @@ class Qwen3TTSDriver:
         self.tts_pad_embed = None          # fp16 (EMBED_DIM,)
         self.trailing_text_hiddens = None  # fp16 (T, EMBED_DIM)
 
+        # ---- 分段计时（2026-12-01 加）----
+        #  目的：回答「RTF 的钱到底花在 talker 还是 decoder 上」——
+        #  仓库此前只有**总** RTF（1.12 = 190.35 s ÷ 170.70 s 音频），
+        #  没有分段占比 ⇒ 不知道该压谁。
+        #
+        #  * ``talker_wall``    talker 生成（prefill → 最后一个 token）的墙钟。
+        #                        ⚠️ **包含**在 embed 回调里**同步**跑的
+        #                        code_predictor（见 _talker_embed_callback），
+        #                        所以 talker 自己的 NPU 时间 = talker_wall − cp_total。
+        #  * ``cp_total``       code_predictor 推理累计（每次 run_code_predictor）。
+        #  * ``decoder_total``  speech_decoder 推理累计（独立线程 ⇒ 与 talker
+        #                        **并行**，两段的墙钟**不叠加**）。
+        #  * ``decoder_wait``   decoder 线程**等帧**的时间（talker 跟不上时
+        #                        这段会变大 ⇒ 说明瓶颈在 talker 侧）。
+        self._prof = {
+            "talker_wall": 0.0,
+            "cp_total": 0.0,
+            "cp_calls": 0,
+            "decoder_total": 0.0,
+            "decoder_calls": 0,
+            "decoder_thread": 0.0,
+            "frames": 0,
+            "windows": 0,
+        }
+        #: 最近一次合成的分段耗时（秒）—— 给调用方/测试脚本读。
+        self.last_profile = {}
+
         # RKNN3Lite instances (one per model)
         self.text_projection = None
         self.talker = None
@@ -1045,12 +1072,75 @@ class Qwen3TTSDriver:
                     buf[i] = self.text_embed[tid]
 
             inp = buf.reshape(1, chunk, self.text_proj_in_dim)
+            # 分段计时：text_projection 的**推理**耗时（不含 host 侧查表）
+            t_tp0 = time.perf_counter()
             outputs = self.text_projection.inference(inputs=[inp])
+            self._prof["tp_total"] = self._prof.get("tp_total", 0.0) + (
+                time.perf_counter() - t_tp0)
+            self._prof["tp_calls"] = self._prof.get("tp_calls", 0) + 1
             if outputs is None:
                 raise RuntimeError("text_projection inference failed")
             chunk_out = np.asarray(outputs[0]).reshape(chunk, out_dim)
             out[start:start + valid_len] = chunk_out[:valid_len]
         return out
+
+    def text_projection_multi(self, groups):
+        """Project several token groups with **one** batched forward pass.
+
+        ``text_projection`` is a plain (non-LLM) model whose input is a
+        fixed-length ``(1, 512, dim)`` fp16 buffer; upstream pads the
+        tail with zeros and keeps only the valid rows of the output
+        (``talker.cc:695-728``), which means each output row depends
+        only on its own input row.  Projecting several token groups in
+        one forward and slicing the result back is therefore numerically
+        identical to projecting them one by one — but it costs **one**
+        512-row forward instead of N of them.
+
+        Why it matters: the prefill used to call the projection 4 times
+        per sentence (base control tokens / role header / first content
+        token / trailing content tokens), and every call is a full
+        512-row forward that costs the same ~31 ms no matter how few
+        tokens it carries.  Merging them cuts the prefill projection
+        cost from ~124 ms to ~31 ms per sentence.
+
+        Set ``WDNAI_TTS_TP_CHECK=1`` to also compute each group
+        separately and log the max absolute difference (self-check).
+        """
+        if self.text_projection is None:
+            raise RuntimeError("text_projection not initialized")
+        groups = [[int(t) for t in g] for g in groups]
+        out_dim = QWEN3_TTS_EMBED_DIM
+        total = sum(len(g) for g in groups)
+        if total == 0:
+            return [np.zeros((0, out_dim), dtype=np.float16) for _ in groups]
+
+        flat = []
+        for g in groups:
+            flat.extend(g)
+        flat_out = self.text_projection_chunked(flat)
+
+        res = []
+        off = 0
+        for g in groups:
+            res.append(flat_out[off:off + len(g)].copy())
+            off += len(g)
+
+        # ---- 数值等价自检（默认关）----
+        if os.environ.get("WDNAI_TTS_TP_CHECK") == "1":
+            worst = 0.0
+            for g, r in zip(groups, res):
+                if not g:
+                    continue
+                ref = self.text_projection_chunked(g)
+                d = float(np.max(np.abs(
+                    ref.astype(np.float32) - r.astype(np.float32))))
+                worst = max(worst, d)
+            print(
+                f"[tp-check] merged({total} tok) vs separate: "
+                f"max_abs_diff={worst:.6e}",
+                flush=True,
+            )
+        return res
 
     # ------------------------------------------------------------------ #
     # speech_decoder (separate inference, not LLM)
@@ -1125,10 +1215,12 @@ class Qwen3TTSDriver:
             self.code_predictor_out_ids = []
             self.code_predictor_step = 0
 
+        t_cp0 = time.perf_counter()
         ret, _ = self.code_predictor.session_run(embeds=code_input_embeds)
+        self._prof["cp_total"] += time.perf_counter() - t_cp0
+        self._prof["cp_calls"] += 1
         if ret != 0:
             raise RuntimeError(f"code_predictor.session_run failed: {ret}")
-
         with self.lock:
             ids = list(self.code_predictor_out_ids)
         if len(ids) != CODEC_MAX_NEW_TOKENS:
@@ -1207,6 +1299,8 @@ class Qwen3TTSDriver:
             ):
                 if state_val == _LLM_RUN_ERROR:
                     _self.talker_failed = True
+                # 分段计时：talker 真正结束的时刻（比外层轮询 loop 精确 ~20 ms）
+                _self._prof["talker_end"] = time.perf_counter()
                 if _self._talker_done_event is not None:
                     _self._talker_done_event.set()
         if state_val == _LLM_RUN_NORMAL:
@@ -1263,6 +1357,8 @@ class Qwen3TTSDriver:
             step = _self.talker_steps
         if _self.frame_queue is not None:
             _self.frame_queue.put(frame)
+            # 分段计时：最后一帧**入队**的时刻（算 tail 时的对照点）
+            _self._prof["last_frame_put"] = time.perf_counter()
 
         next_embed = last_id_hidden.copy()
         for i, tid in enumerate(code_ids):
@@ -1348,12 +1444,51 @@ class Qwen3TTSDriver:
         input_ids = self._encode_text(assist_text)
         dim = QWEN3_TTS_EMBED_DIM
 
-        # 1) instruct embedding (chunked text_projection)
-        instruct_projected = None
+        # ---- 0) 收集所有需要 text_projection 的 token 组 ----
+        #   ⚠️ 过去这些组是**分 4 次**投影的（base 控制 token / role 头 /
+        #   首个内容 token / 尾部内容 token），而每次调用都是**一整趟
+        #   512 行前向**（~31 ms，跟实际带几个 token 无关）⇒ 每句白花
+        #   ~93 ms 的固定开销。text_projection 逐行独立（上游同样按 512
+        #   补零后只取有效行，见 talker.cc:695-728）⇒ 可以拼成**一次**
+        #   前向再切回来。数值等价性见 text_projection_multi 的说明。
+        proj_names = []
+        proj_groups = []
+
+        def _add_group(name, ids):
+            proj_names.append(name)
+            proj_groups.append(list(ids))
+
         if instruct:
             instruct_text = "<|im_start|>user\n" + instruct + "<|im_end|>\n"
-            instruct_ids = self._encode_text(instruct_text)
-            instruct_projected = self.text_projection_chunked(instruct_ids)
+            _add_group("instruct", self._encode_text(instruct_text))
+
+        base_ids = [TTS_BOS_TOKEN_ID, TTS_EOS_TOKEN_ID, TTS_PAD_TOKEN_ID]
+        _add_group("base", base_ids)
+
+        role_ids = [151644, 77091, 198]
+        _add_group("role", role_ids)
+
+        content_ids = []
+        first_id = 0
+        trailing_ids = []
+        if non_streaming_mode:
+            content_ids = [
+                input_ids[i] for i in range(3, max(3, len(input_ids) - 5))]
+            _add_group("content", content_ids)
+        else:
+            first_id = input_ids[3] if len(input_ids) > 3 else 0
+            if first_id < 0 or first_id >= TEXT_VOCAB_SIZE:
+                first_id = 0
+            _add_group("first", [first_id])
+            trailing_ids = input_ids[4:max(4, len(input_ids) - 5)]
+            _add_group("trailing", trailing_ids)
+
+        # ⚠️ **一次**前向投影所有组（原来是 4 次）。
+        projected = self.text_projection_multi(proj_groups)
+        proj = dict(zip(proj_names, projected))
+
+        # 1) instruct embedding (chunked text_projection)
+        instruct_projected = proj.get("instruct")
 
         # 2) Speaker embedding selection
         speaker_embed = None
@@ -1391,8 +1526,7 @@ class Qwen3TTSDriver:
             language_id = CODEC_LANGUAGE_ID.get(dialect, language_id)
 
         # 4) base tts control tokens, projected through text_projection
-        base_ids = [TTS_BOS_TOKEN_ID, TTS_EOS_TOKEN_ID, TTS_PAD_TOKEN_ID]
-        base_proj = self.text_projection_chunked(base_ids)
+        base_proj = proj["base"]
         tts_bos = base_proj[0]
         tts_eos = base_proj[1]
         tts_pad = base_proj[2]
@@ -1428,8 +1562,7 @@ class Qwen3TTSDriver:
         codec_total = codec_input.shape[0]
 
         # 6) role header (text projection)
-        role_ids = [151644, 77091, 198]
-        role_proj = self.text_projection_chunked(role_ids)
+        role_proj = proj["role"]
 
         # 7) fused header: text-side (tpad except last which is tbos) + codec-side
         fused = np.zeros((codec_total - 1, dim), dtype=np.float32)
@@ -1439,9 +1572,8 @@ class Qwen3TTSDriver:
 
         # 8) streaming vs non-streaming content
         if non_streaming_mode:
-            content_ids = [input_ids[i] for i in range(3, max(3, len(input_ids) - 5))]
             if len(content_ids) > 0:
-                content_proj = self.text_projection_chunked(content_ids)
+                content_proj = proj["content"]
                 content_proj = np.concatenate(
                     [content_proj, tts_eos[None, :].astype(np.float32)], axis=0
                 )
@@ -1468,14 +1600,10 @@ class Qwen3TTSDriver:
             final = final.astype(np.float16)
         else:
             # streaming mode: prefill with first content token, store trailing.
-            first_id = input_ids[3] if len(input_ids) > 3 else 0
-            if first_id < 0 or first_id >= TEXT_VOCAB_SIZE:
-                first_id = 0
-            first_proj = self.text_projection_chunked([first_id])[0]
+            first_proj = proj["first"][0]
             first_fused = first_proj.astype(np.float32) + codec_input[codec_total - 1]
-            trailing_ids = input_ids[4:max(4, len(input_ids) - 5)]
             if trailing_ids:
-                trailing_proj = self.text_projection_chunked(trailing_ids)
+                trailing_proj = proj["trailing"]
             else:
                 trailing_proj = np.zeros((0, dim), dtype=np.float16)
             trailing = np.concatenate(
@@ -1542,7 +1670,12 @@ class Qwen3TTSDriver:
             block[:, :n_ctx] = ctx_codes[:, :n_ctx]
         block[:, n_ctx:n_ctx + n_new] = new_codes
 
+        t_dec0 = time.perf_counter()
         outputs = self.speech_decoder.inference(inputs=[block.reshape(1, kFeatSize, kWindowLen)])
+        self._prof["decoder_total"] += time.perf_counter() - t_dec0
+        self._prof["decoder_calls"] += 1
+        self._prof.setdefault("dec_windows", []).append(
+            (t_dec0, time.perf_counter()))
         if outputs is None:
             raise RuntimeError("speech_decoder inference failed")
         audio_full = np.asarray(outputs[0]).reshape(-1).astype(np.float32)
@@ -1568,7 +1701,12 @@ class Qwen3TTSDriver:
         new = n if first else min(kChunkSize, n)
         if first:
             new = min(n, kWindowLen)
+        t_dec0 = time.perf_counter()
         outputs = self.speech_decoder.inference(inputs=[block.reshape(1, kFeatSize, kWindowLen)])
+        self._prof["decoder_total"] += time.perf_counter() - t_dec0
+        self._prof["decoder_calls"] += 1
+        self._prof.setdefault("dec_windows", []).append(
+            (t_dec0, time.perf_counter()))
         if outputs is None:
             raise RuntimeError("speech_decoder inference failed")
         audio_full = np.asarray(outputs[0]).reshape(-1).astype(np.float32)
@@ -1617,6 +1755,17 @@ class Qwen3TTSDriver:
         if not str(text or "").strip():
             raise ValueError("TTS: empty text")
 
+        # ---- 分段计时：一次合成（一句）的完整账 ----
+        #   ⚠️ 计数器在这里重置（**一次调用 = 一句**）⇒ 每句一行 profile。
+        self._prof = {
+            "talker_wall": 0.0, "cp_total": 0.0, "cp_calls": 0,
+            "decoder_total": 0.0, "decoder_calls": 0, "decoder_thread": 0.0,
+            "frames": 0, "windows": 0, "talker_end": 0.0,
+            "embed": 0.0, "tp_total": 0.0, "tp_calls": 0,
+        }
+        t_sentence = time.perf_counter()
+        self._prof["t0_sentence"] = t_sentence
+
         self.load_resources()
         self.init_text_projection()
         self.init_speech_decoder()
@@ -1629,6 +1778,7 @@ class Qwen3TTSDriver:
         )
 
         try:
+            t_embed0 = time.perf_counter()
             prefill = self.build_prefill_embedding(
                 text=text,
                 instruct=instruct,
@@ -1637,6 +1787,8 @@ class Qwen3TTSDriver:
                 ref_speaker=ref_speaker,
                 non_streaming_mode=non_streaming_mode,
             )
+            # build_prefill_embedding 里的 text_projection 推理耗时单独记
+            self._prof["embed"] = time.perf_counter() - t_embed0
 
             t0 = time.time()
             audio = self._run_talker_streaming_with_progress(
@@ -1671,6 +1823,9 @@ class Qwen3TTSDriver:
         first_window_frames: Optional[int] = None,
     ):
         """Run talker + decoder worker with stop + progress hooks."""
+        # ⚠️ 计数器由 ``run_with_progress`` 重置（一次调用 = 一句）⇒ 每句一行 profile。
+        t_start = time.perf_counter()
+
         with self.lock:
             self.talker_failed = False
             self.talker_last_state = None
@@ -1691,6 +1846,7 @@ class Qwen3TTSDriver:
         )
         decoder_t.start()
 
+        t_talker_start = time.perf_counter()
         ret, _ = self.talker.session_run_async(embeds=prefill_embeds)
         if ret != 0:
             self._talker_done_event.set()
@@ -1714,9 +1870,98 @@ class Qwen3TTSDriver:
             )
 
         self.frame_queue.put(None)
+        # 分段计时：主线程**发出结束哨兵**的时刻
+        self._prof["none_put_at"] = time.perf_counter()
         decoder_t.join(timeout=30)
         if decoder_t.is_alive():
             print("[decoder] worker did not finish in time", flush=True)
+
+        # ---- 分段计时汇总 ----
+        #   talker_wall：从 session_run_async 到 talker 报终态（含其回调里
+        #               **同步**跑的 code_predictor）。
+        #   talker_own：talker_wall − cp_total（talker 自己的 NPU 时间）。
+        #   decoder  ：独立线程 ⇒ 与 talker **并行**，墙钟不叠加。
+        #   pre_talker：起 decoder 线程 + session_run_async 的开销。
+        #   tail     ：talker 结束后 decoder 排空最后一个窗口的尾巴。
+        t_end = time.perf_counter()
+        t_sentence = float(self._prof.get("t0_sentence", t_start))
+        talker_end = float(self._prof.get("talker_end") or 0.0)
+        talker_wall = (talker_end - t_talker_start) if talker_end else (t_end - t_talker_start)
+        cp_total = float(self._prof["cp_total"])
+        dec_total = float(self._prof["decoder_total"])
+        dec_thread = float(self._prof["decoder_thread"])
+        audio_sec = sum(a.size for a in self._streamed_audio) / kSampleRate
+        frames = len(self.collected_codes)
+
+        # ---- tail 三分解 ----
+        #   tail_wait：talker 报终态 → decoder **最后一窗开跑**（等帧/唤醒）
+        #   tail_dec ：最后一窗的 speech_decoder 推理（结构性，压不动）
+        #   tail_post：最后一窗结束 → decoder 线程收尾（join 延迟）
+        win_list = self._prof.get("dec_windows") or []
+        last_win = win_list[-1] if win_list else None
+        tail_wait = tail_dec = tail_post = 0.0
+        if last_win and talker_end:
+            tail_wait = max(0.0, last_win[0] - talker_end)
+            tail_dec = max(0.0, last_win[1] - last_win[0])
+            tail_post = max(0.0, t_end - last_win[1])
+        # 帧从「入队」到「decoder 收到」的排队延迟
+        put_at = float(self._prof.get("last_frame_put") or 0.0)
+        got_at = float(self._prof.get("dec_last_frame_at") or 0.0)
+        queue_lat = max(0.0, got_at - put_at) if put_at and got_at else 0.0
+        # 主线程发哨兵 → decoder 收到哨兵
+        none_put = float(self._prof.get("none_put_at") or 0.0)
+        sentinel_at = float(self._prof.get("dec_sentinel_at") or 0.0)
+        sentinel_lat = max(0.0, sentinel_at - none_put) if none_put and sentinel_at else 0.0
+        # 首窗 / 首声（合成侧「第一块音频产出」—— 之前一声不响的那段）
+        first_pcm_at = float(self._prof.get("first_pcm_at") or 0.0)
+        first_pcm = (first_pcm_at - t_start) if first_pcm_at else 0.0
+        dec_first_at = float(self._prof.get("dec_first_window_at") or 0.0)
+        first_window_wait = (dec_first_at - t_start) if dec_first_at else 0.0
+        prof = {
+            "wall": t_end - t_start,
+            "sentence": t_end - t_sentence,
+            "embed": float(self._prof.get("embed", 0.0)),
+            "tp_total": float(self._prof.get("tp_total", 0.0)),
+            "tp_calls": int(self._prof.get("tp_calls", 0)),
+            "pre_talker": t_talker_start - t_start,
+            "talker_wall": talker_wall,
+            "talker_own": max(0.0, talker_wall - cp_total),
+            "cp_total": cp_total,
+            "cp_calls": int(self._prof["cp_calls"]),
+            "decoder_total": dec_total,
+            "decoder_calls": int(self._prof["decoder_calls"]),
+            "decoder_wait": max(0.0, dec_thread - dec_total),
+            "decoder_thread": dec_thread,
+            "tail": max(0.0, t_end - talker_end) if talker_end else 0.0,
+            "tail_wait": tail_wait,
+            "tail_dec": tail_dec,
+            "tail_post": tail_post,
+            "queue_lat": queue_lat,
+            "sentinel_lat": sentinel_lat,
+            "first_pcm": first_pcm,
+            "first_window_wait": first_window_wait,
+            "frames": frames,
+            "windows": int(self._prof["decoder_calls"]),
+            "audio_sec": audio_sec,
+            "rtf": (t_end - t_start) / audio_sec if audio_sec > 0 else 0.0,
+            "decoder_rtf": dec_total / audio_sec if audio_sec > 0 else 0.0,
+        }
+        self.last_profile = prof
+        print(
+            "[tts-profile] "
+            f"sent={prof['sentence']:.3f}s embed={prof['embed']:.3f}s"
+            f"(tp={prof['tp_total']:.3f}s/{prof['tp_calls']}) "
+            f"pre={prof['pre_talker']:.3f}s "
+            f"talker={prof['talker_wall']:.3f}s(own={prof['talker_own']:.3f}s) "
+            f"cp={cp_total:.3f}s/{prof['cp_calls']} "
+            f"decoder={dec_total:.3f}s/{prof['decoder_calls']}win "
+            f"(wait={prof['decoder_wait']:.3f}s) tail={prof['tail']:.3f}s "
+            f"[w={tail_wait:.3f} d={tail_dec:.3f} p={tail_post:.3f} "
+            f"q={queue_lat:.3f} s={sentinel_lat:.3f}] "
+            f"first_pcm={first_pcm:.3f}s(wait={first_window_wait:.3f}s) "
+            f"audio={audio_sec:.2f}s rtf={prof['rtf']:.3f} frames={frames}",
+            flush=True,
+        )
 
         if not self._streamed_audio:
             return np.zeros(0, dtype=np.float32)
@@ -1740,11 +1985,29 @@ class Qwen3TTSDriver:
         见 :data:`FIRST_WINDOW_FRAMES` 的说明（帧覆盖仍精确，不重不漏）。
         """
 
+        # 分段计时：decoder 线程的总时长（含**等帧**的时间）
+        t_dec_thread = time.perf_counter()
+
+        # ⚠️ **结束哨兵 vs 超时** —— 必须区分开！
+        #   队列里放 ``None`` 表示「talker 结束，没有更多帧了」，
+        #   而 ``queue.get(timeout=…)`` **超时**也返回 None。
+        #   过去这两者混在一起 ⇒ 哨兵被消费掉之后，内层循环又白等一次
+        #   **完整的 0.1 s 超时**才发现没东西可取 ⇒ 每句白付 ~0.1 s
+        #   （实测 tail 的 tail_post 段恒为 0.101 s）。
+        #   改成返回不同的哨兵对象后，收到结束哨兵就**立刻**收工。
+        _END = object()
+
         def _get(timeout):
             try:
-                return self.frame_queue.get(timeout=timeout)
+                item = self.frame_queue.get(timeout=timeout)
             except queue.Empty:
-                return None
+                return None  # 超时（还有帧在路上）
+            # 分段计时：decoder 侧「收到帧 / 收到结束哨兵」的时刻
+            if item is None:
+                self._prof["dec_sentinel_at"] = time.perf_counter()
+                return _END
+            self._prof["dec_last_frame_at"] = time.perf_counter()
+            return item
 
         def _stopped():
             return stop_event is not None and stop_event.is_set()
@@ -1760,18 +2023,31 @@ class Qwen3TTSDriver:
 
         buffer = []
         prev_context = []
+        # ⚠️ 「已经没有更多帧了」—— 两个循环**共享**这一个标志。
+        #   收到结束哨兵（或 talker 已结束且队列已空）就置位 ⇒ 之后
+        #   内层循环**直接跳过**，不再白等一次 0.1 s 的队列超时。
+        saw_end = False
+        # 分段计时：decoder 开始**攒首窗**的时刻（= 「等前 25 帧」的起点）
+        self._prof["dec_first_window_at"] = time.perf_counter()
 
         # First window: collect up to ``first_n`` frames, decode.
         while len(buffer) < first_n and not _stopped():
             frame = _get(0.1)
             if frame is None:
                 if self._talker_done_event.is_set():
+                    saw_end = True
                     break
                 continue
+            if frame is _END:
+                saw_end = True
+                break  # talker 结束 ⇒ 没有更多帧了
             buffer.append(frame)
         if buffer and not _stopped():
             codes = self.transcode_for_speech_decoder(buffer)
             audio = self._decode_window_full(codes, first=True)
+            # ⚠️ **第一块音频产出的时刻** = 「合成首窗延迟」的终点
+            #    （在这之前一声不响 ⇒ 交互场景最关心的那个数）。
+            self._prof["first_pcm_at"] = time.perf_counter()
             if audio.size:
                 self._streamed_audio.append(audio)
                 if self.audio_player is not None:
@@ -1797,12 +2073,18 @@ class Qwen3TTSDriver:
 
         # Subsequent windows.
         while not _stopped():
-            while len(buffer) < kChunkSize:
+            while not saw_end and len(buffer) < kChunkSize:
                 frame = _get(0.1)
                 if frame is None:
                     if self._talker_done_event.is_set() and self.frame_queue.empty():
+                        saw_end = True
                         break
                     continue
+                if frame is _END:
+                    # ⚠️ **talker 已结束** ⇒ 不会再有新帧 ⇒ 直接收工，
+                    #    **不要**再白等一次 0.1 s 的队列超时。
+                    saw_end = True
+                    break
                 buffer.append(frame)
             if not buffer:
                 break
@@ -1841,6 +2123,9 @@ class Qwen3TTSDriver:
                 buffer = []
             else:
                 buffer = buffer[kChunkSize:]
+
+        # 分段计时：decoder 线程跑完了（含等帧）
+        self._prof["decoder_thread"] = time.perf_counter() - t_dec_thread
 
     # ------------------------------------------------------------------ #
     # Cleanup
