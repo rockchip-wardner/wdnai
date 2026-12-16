@@ -74,11 +74,14 @@ def build_backend(
             spec, npu_indices=npu_indices,
             npu=npu, device_id=device_id,
         )
+    if spec.kind == "higgs_tts":
+        from .higgs_tts import HiggsTTSBackend  # type: ignore  # noqa: WPS433
+        return HiggsTTSBackend(spec, npu=npu, device_id=device_id)
     cls = _REGISTRY.get(spec.kind)
     if cls is None:
         raise ValueError(
             f"Unknown kind: {spec.kind!r} (expected 'llm' / 'vlm' / 'tts' / 'omni' / "
-            f"'asr' / 'embedding' / 'grounding' / 'depth' / 'image' / 'avatar')"
+            f"'asr' / 'embedding' / 'grounding' / 'depth' / 'image' / 'avatar' / 'higgs_tts')"
         )
     return cls(spec, npu=npu, device_id=device_id)
 

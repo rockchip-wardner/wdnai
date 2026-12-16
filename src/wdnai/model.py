@@ -61,8 +61,8 @@ class ModelSpec:
     """All static configuration + dynamic paths needed for a single model."""
 
     name: str
-    kind: str                                # "llm" | "vlm" | "tts" | "omni" | "asr" | "embedding" | "grounding" | "image" | "decision" | "avatar"
-    variant: str                             # "qwen2.5" | "qwen3" | "qwen2.5-vl" | "qwen3-vl" | "qwen2.5-omni" | "qwen3-tts" | "qwen3-asr" | "qwen3-vl-embedding" | "qwen-image-2.1" | "intern-decision" | "lite-avatar"
+    kind: str                                # "llm" | "vlm" | "tts" | "higgs_tts" | "omni" | "asr" | "embedding" | "grounding" | "image" | "decision" | "avatar"
+    variant: str                             # "qwen2.5" | "qwen3" | "qwen2.5-vl" | "qwen3-vl" | "qwen2.5-omni" | "qwen3-tts" | "higgs" | "qwen3-asr" | "qwen3-vl-embedding" | "qwen-image-2.1" | "intern-decision" | "lite-avatar"
 
     # ---- LLM / VLM / TTS / Omni / ASR resources ----
     # kind=llm uses rknn_path / weight_path; kind=vlm uses rknn_llm_path / rknn_vision_path;
@@ -1362,6 +1362,9 @@ def _default_depth_anything_v3_paths() -> dict:
 #: Directory name the TTS weights live in, under the models root.
 _QWEN3_TTS_DIR_NAME = "Qwen3-TTS"
 
+#: Directory name the Higgs Audio v3 package lives in, under the models root.
+_HIGGS_TTS_DIR_NAME = "Higgs_TTS"
+
 
 #: Directory name the LiteAvatar (数字人) package lives in, under the models root.
 _LITE_AVATAR_DIR_NAME = "Lite-Avatar"
@@ -1391,6 +1394,12 @@ def _qwen3_tts_dir() -> Path:
     """
     override = _os.environ.get("WDNAI_QWEN3_TTS_DIR")
     return Path(override) if override else _models_root() / _QWEN3_TTS_DIR_NAME
+
+
+def _higgs_tts_dir() -> Path:
+    """Resolve the Higgs Audio v3 model directory."""
+    override = _os.environ.get("WDNAI_HIGGS_TTS_DIR")
+    return Path(override) if override else _models_root() / _HIGGS_TTS_DIR_NAME
 
 
 #: Directory name the Qwen3-ASR weights live in, under the models root.
@@ -1583,6 +1592,11 @@ class SystemLanguageModel:
                                     path via ``WDNAI_QWEN3_TTS_DIR``); the 4
                                     ``.1828.rknn`` files are looked up inside
                                     that directory.
+    - ``higgs_tts()``            — Higgs Audio v3 bound to
+                                    ``$WDNAI_MODELS_DIR/Higgs_TTS`` (default
+                                    ``/userdata/models/Higgs_TTS``; override the
+                                    root via ``WDNAI_MODELS_DIR`` or pin a custom
+                                    path via ``WDNAI_HIGGS_TTS_DIR``).
     - ``qwen_2_5_omni_3b()``     — Qwen2.5-Omni-3B (audio) bound to
                                     ``$WDNAI_MODELS_DIR/Qwen2.5-Omni-3B`` (default
                                     ``/userdata/models/Qwen2.5-Omni-3B``; override the
@@ -1715,6 +1729,18 @@ class SystemLanguageModel:
             target="rk1820",
             core_mask=0xFF,
             tts_model_dir=str(_qwen3_tts_dir()),
+        )
+
+    @classmethod
+    def higgs_tts(cls) -> ModelSpec:
+        """Return a :class:`ModelSpec` pre-bound to the Higgs Audio v3 package."""
+        return ModelSpec(
+            name="higgs-tts",
+            kind="higgs_tts",
+            variant="higgs",
+            target="rk1820",
+            core_mask=0xFF,
+            tts_model_dir=str(_higgs_tts_dir()),
         )
 
     # ---- Omni (audio language model) ------------------------------------

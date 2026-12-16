@@ -194,7 +194,7 @@ class LLMSession(ABC):
         identically on both sides of the wire.
         """
         kind = self._model_kind()
-        return kind in ("tts", "grounding", "image", "decision")
+        return kind in ("tts", "higgs_tts", "grounding", "image", "decision")
 
     def _model_kind(self) -> Optional[str]:
         """Best-effort model family: ``"tts"`` / ``"grounding"`` / ``"vlm"`` …
