@@ -38,7 +38,6 @@ Optional overrides (forwarded from ``LLMSession.respond(**overrides)``):
 * ``ref_speaker``   — voice-clone speaker name (``"news_female"`` /
                       ``"baby_girl"`` / ``"lovely_girl"`` / …).
 * ``language``      — ``"auto"`` / ``"chinese"`` / ``"english"`` / …
-* ``speaker``       — built-in SPK_ID entry (``serena`` / ``vivian`` / …).
 * ``volume``        — 0.0–1.0 (applied to the live PCM by the
                       ``AudioPlayer``).
 * ``no_play``       — skip live playback; only produce WAV bytes.
@@ -203,24 +202,11 @@ kSampleRate = 24000
 #: ⚠️ **想要上游行为就显式传 50**（``first_window_frames=50``）。
 FIRST_WINDOW_FRAMES = kChunkSize
 
-# Speaker / language tables (taken from cpp/talker.h)
-SPK_ID = {
-    "serena": 3066, "vivian": 3065, "uncle_fu": 3010, "ryan": 3061,
-    "aiden": 2861, "ono_anna": 2873, "sohee": 2864, "eric": 2875,
-    "dylan": 2878,
-}
-
+# Language table (taken from cpp/talker.h)
 CODEC_LANGUAGE_ID = {
     "chinese": 2055, "english": 2050, "german": 2053, "italian": 2070,
     "portuguese": 2071, "spanish": 2054, "japanese": 2058, "korean": 2064,
     "french": 2061, "russian": 2069,
-    "beijing_dialect": 2074, "sichuan_dialect": 2062,
-}
-
-SPK_IS_DIALECT = {
-    "serena": "false", "vivian": "false", "uncle_fu": "false",
-    "ryan": "false", "aiden": "false", "ono_anna": "false",
-    "sohee": "false", "eric": "sichuan_dialect", "dylan": "beijing_dialect",
 }
 
 # Sampling parameters mirror the C++ demo's constants
@@ -618,56 +604,6 @@ def _resolve_tts_model_dir(spec) -> Path:
         return Path(env)
     root = os.environ.get("WDNAI_MODELS_DIR", "/userdata/models")
     return Path(root) / "Qwen3-TTS"
-
-
-# --------------------------------------------------------------------------- #
-# 内置音色(config speaker)可用性探测
-# --------------------------------------------------------------------------- #
-_CONFIG_SPEAKER_CACHE: dict = {}
-
-
-def available_config_speakers(model_dir) -> dict:
-    """本模型**真正可用**的内置音色 → ``{名字: input_embed 行号}``。
-
-    ``SPK_ID`` 的 9 个内置音色只在 **CustomVoice** 权重里训练过;部署
-    **Base**(声音克隆)权重时那些行是没训练的占位噪声(实测 norm
-    0.022~0.023,而训练过的行是 0.056~1.64,参考音色是 17)—— 塞进
-    talker 等于没给音色条件,模型每次生成都自由发挥。
-
-    所以按行内容**实测有效性**:norm 要高出「表内噪声地板」一个数量级。
-    不是按名字白名单 —— 换成 CustomVoice 转换的模型,这里自动放行。
-    任何异常退化成 ``{}``:宁可少给选项,不能给「选了却不生效」的假选项。
-    """
-    path = Path(model_dir) / "talker_input_embed.fp16.bin"
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    key = (str(path), st.st_mtime_ns, st.st_size)
-    hit = _CONFIG_SPEAKER_CACHE.get(key)
-    if hit is not None:
-        return dict(hit)
-
-    try:
-        emb = np.fromfile(path, dtype=np.float16).reshape(
-            TALKER_VOCAB_SIZE, QWEN3_TTS_EMBED_DIM)
-        norms = np.linalg.norm(emb.astype(np.float32), axis=1)
-        # 噪声地板 = 表内最低 5% 的典型量级(比 min 稳,万一有几行
-        # 恰好是 0)。实测 Base 模型:地板 0.022,门槛 0.176。
-        floor = float(np.percentile(norms, 5))
-        threshold = 8.0 * floor
-        out = {
-            name: int(row)
-            for name, row in SPK_ID.items()
-            if 0 <= int(row) < TALKER_VOCAB_SIZE
-            and float(norms[int(row)]) >= threshold
-        }
-    except Exception as e:  # noqa: BLE001
-        LOG.warning("available_config_speakers failed for %s: %s", path, e)
-        return {}
-
-    _CONFIG_SPEAKER_CACHE[key] = dict(out)
-    return dict(out)
 
 
 # --------------------------------------------------------------------------- #
@@ -1420,7 +1356,6 @@ class Qwen3TTSDriver:
         text,
         instruct="",
         language="auto",
-        speaker="",
         ref_speaker="",
         non_streaming_mode=False,
     ):
@@ -1502,28 +1437,11 @@ class Qwen3TTSDriver:
                 f"{'available: '+ ', '.join(sorted(self.speaker_embeddings)) if self.speaker_embeddings else 'no speaker_embeddings loaded'}"
             )
 
-        input_speaker_lower = _to_lower(speaker) if speaker else ""
-        if speaker_embed is None and input_speaker_lower:
-            sid = SPK_ID.get(input_speaker_lower)
-            if sid is not None:
-                speaker_embed = self.input_embed[int(sid)].astype(np.float32).copy()
-            else:
-                print(f"[speaker] '{input_speaker_lower}' not in SPK_ID, skipping")
-
         # 3) Language id
         language_id = -1
         language_lower = _to_lower(language)
         if language_lower != "auto":
             language_id = CODEC_LANGUAGE_ID.get(language_lower, -1)
-
-        is_config_speaker = bool(speaker_embed is not None)
-        dialect = SPK_IS_DIALECT.get(input_speaker_lower, "false")
-        if (
-            (language_lower == "auto" or language_lower == "chinese")
-            and is_config_speaker
-            and dialect != "false"
-        ):
-            language_id = CODEC_LANGUAGE_ID.get(dialect, language_id)
 
         # 4) base tts control tokens, projected through text_projection
         base_proj = proj["base"]
@@ -1724,7 +1642,6 @@ class Qwen3TTSDriver:
         text,
         output_path,
         language="auto",
-        speaker="",
         ref_speaker="",
         instruct="",
         non_streaming_mode=False,
@@ -1783,7 +1700,6 @@ class Qwen3TTSDriver:
                 text=text,
                 instruct=instruct,
                 language=language,
-                speaker=speaker,
                 ref_speaker=ref_speaker,
                 non_streaming_mode=non_streaming_mode,
             )
@@ -2212,7 +2128,10 @@ class TTSBackend:
         from ..attachment import Attachment  # noqa: F401
         ref_speaker = overrides.get("ref_speaker", DEFAULT_REF_SPEAKER)
         language = overrides.get("language", "auto")
-        speaker = overrides.get("speaker", "")
+        _legacy_speaker = str(overrides.get("speaker") or "").strip()
+        if _legacy_speaker:
+            raise ValueError(
+                "内置音色已移除（speaker=%r）；请改用 ref_speaker" % _legacy_speaker)
         instruct = overrides.get("instruct", "")
         volume = overrides.get("volume", 0.5)
         no_play = bool(overrides.get("no_play", False))
@@ -2235,7 +2154,7 @@ class TTSBackend:
             audio = self.driver.run_with_progress(
                 text=prompt,
                 output_path=tmp_path,
-                language=language, speaker=speaker, ref_speaker=ref_speaker,
+                language=language, ref_speaker=ref_speaker,
                 instruct=instruct, non_streaming_mode=non_streaming,
                 play=not no_play, volume=volume, audio_device=None,
                 stop_event=stop_event, on_step=on_step,
