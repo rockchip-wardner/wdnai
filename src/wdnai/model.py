@@ -1740,6 +1740,10 @@ class SystemLanguageModel:
             variant="higgs",
             target="rk1820",
             core_mask=0xFF,
+            # ar_body 常驻：省掉每请求约 21 s 的重复加载（短句 30 s -> 约 5-9 s）。
+            # codec 段保持用完即释放（codec_encoder 与 ar_body 不能同时驻留）。
+            # 去掉本行即恢复原行为。
+            options={"higgs_resident": True},
             tts_model_dir=str(_higgs_tts_dir()),
         )
 

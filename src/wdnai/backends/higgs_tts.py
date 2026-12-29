@@ -757,12 +757,16 @@ class _HiggsEngine(object):
     """
 
     def __init__(self, root: Path, device_id: Optional[str], npu: Optional[int],
-                 core_mask: int, kvcache_tokens: int, resident: bool):
+                 core_mask: int, kvcache_tokens: int, resident: bool,
+                 resident_codec: bool = False):
         self.root = Path(root)
         self.hb = _load_runtime(self.root)
         self.core_mask = int(core_mask)
         self.kvcache_tokens = int(kvcache_tokens)
         self.resident = bool(resident)
+        # codec 段单独开关：codec_encoder 与 ar_body 不能同时驻留（实测
+        # MODEL_SETUP fail），所以 codec 默认不常驻，只让 ar_body 常驻。
+        self.resident_codec = bool(resident_codec)
         self._raw_device_id = self.hb.select_device(
             0, _resolve_device_id(self.hb, npu, device_id))[0]
         self._sw: Optional[_SharedWeights] = None
@@ -1013,7 +1017,7 @@ class _HiggsEngine(object):
             codes = _rvq_encode(lat, self.shared.rvq)[:, 0, :].T   # [T, 8]
             return apply_delay(np.ascontiguousarray(codes, dtype=np.int64))
         finally:
-            if not self.resident:
+            if not self.resident_codec:
                 self._release_codec("codec_encoder")
 
     def _decode_once(self, lat_bct: np.ndarray) -> np.ndarray:
@@ -1098,7 +1102,7 @@ class _HiggsEngine(object):
                 return self._decode_once(lat)
             return self._decode_chunked(lat, int(overlap_frames))
         finally:
-            if not self.resident:
+            if not self.resident_codec:
                 self._release_codec("codec_decoder")
 
 
@@ -1139,6 +1143,7 @@ class HiggsTTSBackend:
     ):
         self.spec = spec
         self.last_info: Optional[Dict[str, Any]] = None   # 最近一次合成的分段报告
+        self._ref_cache: Dict[tuple, Any] = {}            # 参考码缓存（见 _ref_code）
         self.model_dir = _resolve_higgs_model_dir(spec, model_dir)
         if not self.model_dir.is_dir():
             raise FileNotFoundError(f"Higgs 模型目录不存在: {self.model_dir}")
@@ -1159,19 +1164,51 @@ class HiggsTTSBackend:
         self.core_mask = int(core_mask)
         self.kvcache_tokens = int(kvcache_tokens)
         self.resident = bool(opts.get("higgs_resident", resident))
+        self.resident_codec = bool(opts.get("higgs_resident_codec", False))
 
         t0 = time.perf_counter()
         self._engine = _HiggsEngine(self.model_dir, device_id, npu, self.core_mask,
-                                    self.kvcache_tokens, self.resident)
+                                    self.kvcache_tokens, self.resident,
+                                    self.resident_codec)
         self._device_id = self._engine._raw_device_id
         LOG.info(
-            "HiggsTTSBackend 已就绪: model_dir=%s device=%s resident=%s 启动 %.1f s",
+            "HiggsTTSBackend 已就绪: model_dir=%s device=%s resident=%s "
+            "resident_codec=%s 启动 %.1f s",
             self.model_dir,
             (self._device_id.decode(errors="replace")
              if isinstance(self._device_id, bytes) else str(self._device_id)),
-            self.resident, time.perf_counter() - t0)
+            self.resident, self.resident_codec, time.perf_counter() - t0)
 
     # ------------------------------------------------------------------ #
+    def _ref_code(self, ref_wav, ref_seconds: int):
+        """参考音频 -> delay 后的参考码（按音色缓存）。
+
+        codec_encoder 与 ar_body 不能同时驻留（实测 device 侧 MODEL_SETUP fail），
+        而 ar_body 常驻是省掉每请求约 21 s 加载的关键。参考码只取决于参考音频
+        本身，所以按 (路径, 大小, mtime, ref_seconds) 缓存：命中就不再加载
+        编码器；未命中时先释放 ar_body 给编码器腾卡。
+        """
+        eng = self._engine
+        key = None
+        try:
+            p = Path(str(ref_wav))
+            st = p.stat()
+            key = (str(p), int(st.st_size), int(st.st_mtime), int(ref_seconds))
+        except Exception:  # noqa: BLE001
+            key = None
+        if key is not None:
+            hit = self._ref_cache.get(key)
+            if hit is not None:
+                return hit.copy()
+        if eng.resident and eng._ar is not None:
+            eng._release_ar()
+        code = eng.encode_ref(_load_ref_wav(ref_wav, ref_seconds))
+        if key is not None:
+            if len(self._ref_cache) >= 32:
+                self._ref_cache.clear()
+            self._ref_cache[key] = code.copy()
+        return code
+
     def _build_prompt_emb(self, eng, text_ids, ref_text_ids, ref_delayed):
         """prompt token 序列 -> ``[1, P, 2560]`` embedding（音频段用帧 embedding 替换）。"""
         ids = eng.special_ids
@@ -1259,8 +1296,7 @@ class HiggsTTSBackend:
         ref_delayed = None
         ref_text_ids = None
         if ref_wav:
-            wav_in = _load_ref_wav(ref_wav, ref_seconds)
-            ref_delayed = eng.encode_ref(wav_in)
+            ref_delayed = self._ref_code(ref_wav, ref_seconds)
             if ref_text:
                 ref_text_ids = tok.encode(str(ref_text),
                                           add_special_tokens=False).ids
