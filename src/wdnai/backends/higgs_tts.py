@@ -166,6 +166,11 @@ def _load_runtime(runtime_dir: Path):
         spec.loader.exec_module(module)
     finally:
         sys.dont_write_bytecode = prev_dont_write
+    # 覆盖 higgs_board.py 默认硬编码的模型目录路径
+    rt_str = str(runtime_dir.resolve())
+    module.ROOT = rt_str
+    module.REF_NPZ = os.path.join(rt_str, "board_ref.npz")
+    module.BUNDLE = os.path.join(rt_str, "ar_body.llm_runtime_controls.npz")
     return module
 
 
