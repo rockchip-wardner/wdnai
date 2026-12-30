@@ -430,40 +430,62 @@ def _split_sentences(text: str) -> List[str]:
     return out
 
 
+_TAG_RE = re.compile(r"<\|[^|<>]+\|>")
+
+
+def _split_tagged(s: str, target: int, search_right_soft: bool) -> Tuple[str, str]:
+    """按目标位置切分含 <|...|> 控制标签的文本：优先软标点，绝不切在标签内。"""
+    m_lead = re.match(r"^(?:<\|[^|<>]+\|>)+", s)
+    prefix = m_lead.group(0) if m_lead else ""
+    body = s[len(prefix):]
+    if len(_TAG_RE.sub("", body).strip()) < 2:
+        return s, ""
+    n = len(body)
+    forbidden = set()
+    for tm in _TAG_RE.finditer(body):
+        for k in range(tm.start(), tm.end() - 1):
+            forbidden.add(k)
+    lim = max(1, min(n - 1, target - len(prefix)))
+    best = -1
+    for i in range(lim, -1, -1):
+        if i < n - 1 and i not in forbidden and body[i] in _SOFT_TRIM:
+            best = i
+            break
+    if best <= 0 and search_right_soft:
+        for i in range(lim + 1, n - 1):
+            if i not in forbidden and body[i] in _SOFT_TRIM:
+                best = i
+                break
+    if best <= 0:
+        for d in range(n):
+            for cand in (lim - d, lim + d):
+                if 0 < cand < n - 1 and cand not in forbidden:
+                    best = cand
+                    break
+            if best > 0:
+                break
+    if best <= 0 or best >= n - 1:
+        return s, ""
+    head = (prefix + body[:best + 1]).strip()
+    tail_body = body[best + 1:].strip()
+    if not tail_body:
+        return s, ""
+    tail = tail_body if tail_body.startswith("<|emotion:") else (prefix + tail_body)
+    return head, tail
+
+
 def _cut_soft(s: str, n: int) -> Tuple[str, str]:
     """把 s 切成 <= n 的前半段，优先落在逗号一类的软标点上。"""
     if len(s) <= n:
         return s, ""
-    head = s[:n]
-    k = -1
-    for i in range(len(head) - 1, -1, -1):
-        if head[i] in _SOFT_TRIM:
-            k = i
-            break
-    if k <= 0:
-        return s[:n], s[n:]
-    return s[:k + 1], s[k + 1:]
+    return _split_tagged(s, n, search_right_soft=False)
 
 
 def _cut_half(s: str) -> Tuple[str, str]:
-    """把一段对半切（优先软标点）；用于 KV 预算不足 / 打满时重切。"""
-    n = len(s)
-    if n < 2:
+    """把一段对半切（优先软标点，不切碎控制标签）；用于 KV 重切。"""
+    if len(s) < 2:
         return s, ""
-    mid = n // 2
-    best = -1
-    for i in range(mid, -1, -1):
-        if s[i] in _SOFT_TRIM:
-            best = i
-            break
-    if best <= 0:
-        for i in range(mid + 1, n):
-            if s[i] in _SOFT_TRIM:
-                best = i
-                break
-    if best <= 0 or best >= n - 1:
-        best = mid
-    return s[:best + 1].strip(), s[best + 1:].strip()
+    return _split_tagged(s, len(s) // 2, search_right_soft=True)
 
 
 def _trim_edges(wav: np.ndarray, keep_ms: float,
@@ -598,9 +620,12 @@ def _pack_segments(text: str, tok_count, budget: int,
     pieces: List[str] = []
     for s in _split_sentences(text):
         while cost(s) > budget and len(s) > _SEG_MIN_CHARS:
-            head, s = _cut_soft(s, max(_SEG_MIN_CHARS, len(s) // 2))
+            head, rest = _cut_soft(s, max(_SEG_MIN_CHARS, len(s) // 2))
+            if not rest or head == s:
+                break
             if head:
                 pieces.append(head)
+            s = rest
         if s:
             pieces.append(s)
 
