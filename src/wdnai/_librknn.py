@@ -1042,6 +1042,8 @@ class _Runtime:
         self._user_mem_blocks: List[int] = []
         self.inputs: List[_RknnTensor] = []
         self.outputs: List[_RknnTensor] = []
+        self._in_arr: Any = None
+        self._out_arr: Any = None
         self.n_inputs = 0
         self.n_outputs = 0
         self._tensor_mem_pointers: List[int] = []
@@ -1100,6 +1102,8 @@ class _Runtime:
         # Build the input / output arrays.
         self._input_tensor_refs = [self._build_tensor(i, is_input=True) for i in range(self.n_inputs)]
         self._output_tensor_refs = [self._build_tensor(i, is_input=False) for i in range(self.n_outputs)]
+        self._in_arr = (_RknnTensor * self.n_inputs)(*self._input_tensor_refs) if self.n_inputs else None
+        self._out_arr = (_RknnTensor * self.n_outputs)(*self._output_tensor_refs) if self.n_outputs else None
         self.inputs = list(self._input_tensor_refs)
         self.outputs = list(self._output_tensor_refs)
 
@@ -1164,6 +1168,8 @@ class _Runtime:
         self._attr_refs.clear()
         self.inputs = []
         self.outputs = []
+        self._in_arr = None
+        self._out_arr = None
         self.n_inputs = 0
         self.n_outputs = 0
 
@@ -1346,22 +1352,46 @@ class _Runtime:
             raise RuntimeError(f"rknn3_query({cmd}) failed: ret={ret}")
 
     # ------------------------------------------------------------------ #
-    def run(self) -> int:
+    def sync_input(self, idx: int) -> None:
+        """Flush input tensor ``idx`` to the NPU (``TO_DEVICE``)."""
+        self._check_alive()
+        if idx >= self.n_inputs or self._in_arr is None:
+            raise IndexError(f"input index {idx} >= n_inputs {self.n_inputs}")
+        mem = self._in_arr[idx].mem
+        if mem:
+            ret = self.lib.rknn3_mem_sync(
+                self.context, mem, c_int32(int(_MemSyncMode.TO_DEVICE)),
+            )
+            if ret != 0:
+                raise RuntimeError(f"rknn3_mem_sync input[{idx}] failed: ret={ret}")
+
+    def run_selected(
+        self,
+        sync_inputs: Optional[Sequence[int]] = None,
+        sync_outputs: Optional[Sequence[int]] = None,
+    ) -> int:
+        """Run the model while syncing only the specified input/output indices.
+
+        Constant inputs (e.g. multi-MB RoPE tables) can be written and flushed
+        once via :meth:`set_input_data` + :meth:`sync_input` after
+        :meth:`set_shape`, then omitted from ``sync_inputs`` on subsequent
+        steps to avoid redundant per-step DMA flushes.
+        """
         self._check_alive()
         if not self._input_tensor_refs or not self._output_tensor_refs:
             raise RuntimeError("run() before create_tensor()")
         n_in = len(self._input_tensor_refs)
         n_out = len(self._output_tensor_refs)
-        in_arr = (_RknnTensor * n_in)(*self._input_tensor_refs)
-        out_arr = (_RknnTensor * n_out)(*self._output_tensor_refs)
-        # The C examples (e.g. Qwen3_5_VL/cpp/vision/rknn_qwen3_5_vl_vision.cc)
-        # call ``rknn3_mem_sync(.., RKNN3_MEMORY_SYNC_TO_DEVICE)`` for each
-        # input tensor right before ``rknn3_run`` and ``.._FROM_DEVICE`` for
-        # each output right after. Skipping those steps leaves the NPU
-        # reading stale bytes from the cacheable input buffers, which on this
-        # driver manifests as the model producing all-zero outputs (the
-        # buffer was memset to 0 on create_mem and never flushed).
-        for i in range(n_in):
+        in_arr = self._in_arr
+        out_arr = self._out_arr
+        if in_arr is None or len(in_arr) != n_in:
+            in_arr = (_RknnTensor * n_in)(*self._input_tensor_refs)
+            self._in_arr = in_arr
+        if out_arr is None or len(out_arr) != n_out:
+            out_arr = (_RknnTensor * n_out)(*self._output_tensor_refs)
+            self._out_arr = out_arr
+        in_indices = range(n_in) if sync_inputs is None else sync_inputs
+        for i in in_indices:
             if in_arr[i].mem:
                 ret = self.lib.rknn3_mem_sync(
                     self.context, in_arr[i].mem, c_int32(int(_MemSyncMode.TO_DEVICE)),
@@ -1375,7 +1405,8 @@ class _Runtime:
         )
         if ret != 0:
             raise RuntimeError(f"rknn3_run failed: ret={ret}")
-        for i in range(n_out):
+        out_indices = range(n_out) if sync_outputs is None else sync_outputs
+        for i in out_indices:
             if out_arr[i].mem:
                 ret2 = self.lib.rknn3_mem_sync(
                     self.context, out_arr[i].mem, c_int32(int(_MemSyncMode.FROM_DEVICE)),
@@ -1383,6 +1414,9 @@ class _Runtime:
                 if ret2 != 0:
                     raise RuntimeError(f"rknn3_mem_sync output[{i}] failed: ret={ret2}")
         return int(ret)
+
+    def run(self) -> int:
+        return self.run_selected()
 
     # ------------------------------------------------------------------ #
     def release(self) -> None:

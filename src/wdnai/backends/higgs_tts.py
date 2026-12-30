@@ -50,6 +50,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
@@ -764,9 +765,10 @@ class _HiggsEngine(object):
         self.core_mask = int(core_mask)
         self.kvcache_tokens = int(kvcache_tokens)
         self.resident = bool(resident)
-        # codec 段单独开关：codec_encoder 与 ar_body 不能同时驻留（实测
-        # MODEL_SETUP fail），所以 codec 默认不常驻，只让 ar_body 常驻。
+        # codec_encoder 与 ar_body 不能同时驻留，默认用完即释放；
+        # codec_decoder 仅约 45 MB 且本就与 ar_body 共存，resident=True 时一并常驻。
         self.resident_codec = bool(resident_codec)
+        self.resident_decoder = bool(resident or resident_codec)
         self._raw_device_id = self.hb.select_device(
             0, _resolve_device_id(self.hb, npu, device_id))[0]
         self._sw: Optional[_SharedWeights] = None
@@ -779,7 +781,10 @@ class _HiggsEngine(object):
         self._bundle = None
         self._rope: Dict[int, Any] = {}
         self._sid: Optional[int] = None
+        self._shape_io: Optional[Tuple[int, int, int]] = None
         self._hidden_idx = 0
+        self._codec_shapes: Dict[str, Dict[int, int]] = {}
+        self._codec_sid: Dict[str, Optional[int]] = {}
 
     # ---- CPU 侧 ----
     @property
@@ -809,11 +814,30 @@ class _HiggsEngine(object):
         return self._ids
 
     # ---- ar_body ----
+    def _load_segment(self, seg: str):
+        """加载单个 RKNN 段（跳过 higgs_board.load_segment 里对 2 GB 权重的 sha256）。"""
+        from .._librknn import RKNN3Lite
+        base = self.root / self.hb.SEG_FILES[seg]
+        rknn = str(base) + ".rknn"
+        weight = str(base) + ".weight"
+        lit = RKNN3Lite(llm_mode=False)
+        setattr(lit, "_higgs_requires_kvcache", bool(seg == "ar_body"))
+        rc = lit.load_rknn(rknn, weight)
+        if rc != 0:
+            raise RuntimeError(f"[{seg}] load_rknn rc={rc}")
+        t0 = time.perf_counter()
+        rc = lit.init_runtime(target="rk1828", core_mask=self.core_mask,
+                              device_id=self._raw_device_id)
+        init_s = time.perf_counter() - t0
+        if rc != 0:
+            raise RuntimeError(f"[{seg}] init_runtime rc={rc}")
+        return lit, init_s
+
     def _ensure_ar(self) -> None:
         if self._ar is not None:
             return
         hb = self.hb
-        lit, ident = hb.load_segment("ar_body", self._raw_device_id, self.core_mask)
+        lit, init_s = self._load_segment("ar_body")
         kvc = hb.PagedKvCache(lit, tokens=self.kvcache_tokens)
         try:
             rep = kvc.setup()
@@ -827,8 +851,9 @@ class _HiggsEngine(object):
         self._bundle = hb.load_bundle()
         self._rope = {}
         self._sid = None
+        self._shape_io = None
         LOG.info("Higgs ar_body 就绪: %d 页 / %.1f MiB, init %.1fs",
-                 rep["n_page_mems"], rep["total_mib"], ident.get("init_runtime_s", -1))
+                 rep["n_page_mems"], rep["total_mib"], init_s)
 
     def _release_ar(self) -> None:
         if self._ar is None:
@@ -838,6 +863,7 @@ class _HiggsEngine(object):
         self._bundle = None
         self._rope = {}
         self._sid = None
+        self._shape_io = None
         try:
             if kvc is not None:
                 kvc.teardown()
@@ -853,63 +879,130 @@ class _HiggsEngine(object):
             return
         self._ar.set_shape(sid)
         self._sid = sid
+        attrs = self.hb.in_attrs(self._ar)
         self._hidden_idx = self.hb.pick_output(self.hb.out_attrs(self._ar), "hidden")
+        self._shape_io = None
+        rt = getattr(self._ar, "rknn_runtime", None)
+        if rt is None or not hasattr(rt, "run_selected"):
+            return
+        by_name = {a["name"]: a for a in attrs}
+        need = ("input_embeds", "attention_mask", "num_logits_to_keep",
+                "rope_cos_cache", "rope_sin_cache", "control_variables")
+        if any(k not in by_name for k in need):
+            return
+        idx_emb = int(by_name["input_embeds"]["index"])
+        idx_ctrl = int(by_name["control_variables"]["index"])
+        n_seq = int(by_name["input_embeds"]["shape"][1])
+        cos, sin = self._rope_for(sid, attrs)
+        const_vals = {
+            "attention_mask": np.ones((1, n_seq), dtype=np.float32),
+            "num_logits_to_keep": np.array([n_seq - 1], dtype=np.int32),
+            "rope_cos_cache": cos,
+            "rope_sin_cache": sin,
+        }
+        # 常量输入在切形状时写入并 sync 一次，避免每步重复搬运 4.2 MB RoPE。
+        for name, arr in const_vals.items():
+            a = by_name[name]
+            want = [int(x) for x in a["shape"]]
+            got = [int(x) for x in np.asarray(arr).shape]
+            if all(x > 0 for x in want) and want != got:
+                raise RuntimeError(
+                    f"输入 {name} 形状 {got!r} 与模型 attr {want!r} 不一致")
+            idx = int(a["index"])
+            rt.set_input_data(idx, arr, None)
+            rt.sync_input(idx)
+        self._shape_io = (idx_emb, idx_ctrl, n_seq)
 
-    def _rope_for(self, sid: int):
+    def _rope_for(self, sid: int, attrs=None):
         if sid not in self._rope:
+            if attrs is None:
+                attrs = self.hb.in_attrs(self._ar)
             self._rope[sid] = self.hb.rope_for_model(
-                self.hb.in_attrs(self._ar), self._bundle["rope"])
+                attrs, self._bundle["rope"])
         return self._rope[sid]
 
     def _hidden(self, out) -> np.ndarray:
         return np.asarray(out[self._hidden_idx], dtype=np.float32).reshape(-1)
 
-    def _decode_step(self, emb_1_1_d: np.ndarray, pos: int, rope1) -> np.ndarray:
+    def _ar_step(self, emb: np.ndarray, ctrl: np.ndarray, *,
+                 read_hidden: bool = True, pos_hint: int = -1) -> Optional[np.ndarray]:
+        """执行一次 ar_body 前向（快速路径仅写入并同步 input_embeds 与 control_variables）。"""
         hb, lit = self.hb, self._ar
+        if self._shape_io is not None:
+            hb.ar_guard(lit)
+            idx_emb, idx_ctrl, n_seq = self._shape_io
+            if int(emb.shape[1]) != n_seq:
+                raise RuntimeError(
+                    f"input_embeds seq={emb.shape[1]} 与当前形状组 n_seq={n_seq} 不一致")
+            rt = lit.rknn_runtime
+            rt.set_input_data(idx_emb, emb, None)
+            rt.set_input_data(idx_ctrl, ctrl, None)
+            rc = rt.run_selected(
+                sync_inputs=(idx_emb, idx_ctrl),
+                sync_outputs=(self._hidden_idx,) if read_hidden else (),
+            )
+            if rc != 0:
+                raise RuntimeError(f"ar_body run_selected 返回 rc={rc} pos={pos_hint}")
+            if not read_hidden:
+                return None
+            h = np.asarray(rt.get_output(self._hidden_idx), dtype=np.float32).reshape(-1)
+            if not np.all(np.isfinite(h)):
+                raise RuntimeError(f"ar_body pos={pos_hint} 输出含非有限值")
+            return h
+        # 兜底路径（兼容无 rknn_runtime 的 mock 对象）
+        n_seq = int(emb.shape[1])
         inputs, _order = hb.build_ar_inputs(
-            lit, np.ascontiguousarray(emb_1_1_d, dtype=np.float32), 0, rope1,
-            np.array([_decode_ctrl(pos)], dtype=np.int32))
+            lit, np.ascontiguousarray(emb, dtype=np.float32), n_seq - 1,
+            self._rope_for(self._sid), ctrl)
         out = hb.guarded_inference(lit, inputs)
         if out is None:
-            raise RuntimeError(f"decode inference() 返回 None pos={pos}")
+            raise RuntimeError(f"ar_body inference() 返回 None pos={pos_hint}")
+        if not read_hidden:
+            return None
         h = self._hidden(out)
         if not np.all(np.isfinite(h)):
-            raise RuntimeError(f"decode pos={pos} 输出含非有限值")
+            raise RuntimeError(f"ar_body pos={pos_hint} 输出含非有限值")
         return h
+
+    def _decode_step(self, emb_1_1_d: np.ndarray, pos: int, rope1=None, *,
+                     read_hidden: bool = True) -> Optional[np.ndarray]:
+        ctrl = np.array([_decode_ctrl(pos)], dtype=np.int32)
+        return self._ar_step(emb_1_1_d, ctrl, read_hidden=read_hidden, pos_hint=pos)
 
     def _run_prompt(self, emb: np.ndarray) -> Tuple[np.ndarray, int]:
         """把 prompt 写进 KV cache，返回最后一个位置的 hidden 与 prompt 长度。"""
-        hb, lit, b = self.hb, self._ar, self._bundle
+        b = self._bundle
         P = int(emb.shape[1])
         ent128, ent1 = b["entries"][_PREFILL], b["entries"][1]
+        h: Optional[np.ndarray] = None
         if P >= _PREFILL:
             sid = int(ent128["dynamic_idx"])
             self._set_shape(sid)
-            inputs, _o = hb.build_ar_inputs(
-                lit, np.ascontiguousarray(emb[:, :_PREFILL, :]), _PREFILL - 1,
-                self._rope_for(sid), ent128["groups"][0][0])
-            out = hb.guarded_inference(lit, inputs)
-            if out is None:
-                raise RuntimeError("prefill inference() 返回 None")
-            h = self._hidden(out)
-            start = _PREFILL
+            n_chunks = P // _PREFILL
+            start = n_chunks * _PREFILL
+            for c in range(n_chunks):
+                pos = c * _PREFILL
+                ctrl = (ent128["groups"][0][0] if pos == 0 else
+                        np.array([[pos, _PREFILL, 0, 0, 0, pos, 0, pos, 1]],
+                                 dtype=np.int32))
+                need_h = (c == n_chunks - 1 and start == P)
+                h = self._ar_step(
+                    emb[:, pos:pos + _PREFILL, :], ctrl,
+                    read_hidden=need_h, pos_hint=pos)
         else:
             sid = int(ent1["dynamic_idx"])
             self._set_shape(sid)
-            inputs, _o = hb.build_ar_inputs(
-                lit, np.ascontiguousarray(emb[:, 0:1, :]), 0,
-                self._rope_for(sid), ent1["groups"][0][0])
-            out = hb.guarded_inference(lit, inputs)
-            if out is None:
-                raise RuntimeError("prefill inference() 返回 None")
-            h = self._hidden(out)
+            h = self._ar_step(
+                emb[:, 0:1, :], ent1["groups"][0][0],
+                read_hidden=(P == 1), pos_hint=0)
             start = 1
         if start < P:
             sid1 = int(ent1["dynamic_idx"])
             self._set_shape(sid1)
-            rope1 = self._rope_for(sid1)
             for pos in range(start, P):
-                h = self._decode_step(emb[:, pos:pos + 1, :], pos, rope1)
+                h = self._decode_step(
+                    emb[:, pos:pos + 1, :], pos, read_hidden=(pos == P - 1))
+        assert h is not None
         return h, P
 
     def generate(self, prompt_emb: np.ndarray, max_frames: int, temperature: float,
@@ -969,23 +1062,41 @@ class _HiggsEngine(object):
         return np.stack(rows, axis=0), info
 
     # ---- codec ----
-    def _pick_codec_shape(self, lit, want: int) -> Optional[int]:
-        for g in range(4):
-            try:
-                lit.set_shape(g)
-            except Exception:  # noqa: BLE001
-                continue
-            sh = self.hb.in_attrs(lit)[0]["shape"]
-            if len(sh) >= 2 and int(sh[-1]) == int(want):
-                return g
-        return None
+    def _set_codec_shape(self, seg: str, lit, want: int) -> None:
+        shapes = self._codec_shapes.get(seg)
+        if shapes is None:
+            shapes = {}
+            last_g: Optional[int] = None
+            n_expect = len(_ENC_SAMPLES) if seg == "codec_encoder" else len(_DEC_FRAMES)
+            for rng in (range(n_expect), range(n_expect, 4)):
+                for g in rng:
+                    try:
+                        lit.set_shape(g)
+                    except Exception:  # noqa: BLE001
+                        break
+                    last_g = g
+                    sh = self.hb.in_attrs(lit)[0]["shape"]
+                    if len(sh) >= 2:
+                        shapes[int(sh[-1])] = g
+                if int(want) in shapes:
+                    break
+            self._codec_shapes[seg] = shapes
+            self._codec_sid[seg] = last_g
+        sid = shapes.get(int(want))
+        if sid is None:
+            raise RuntimeError(f"{seg} 没有长度={want} 的形状组（支持 {sorted(shapes)}）")
+        if self._codec_sid.get(seg) != sid:
+            lit.set_shape(sid)
+            self._codec_sid[seg] = sid
 
     def _ensure_codec(self, seg: str):
         attr = "_enc" if seg == "codec_encoder" else "_dec"
         lit = getattr(self, attr)
         if lit is None:
-            lit, _ident = self.hb.load_segment(seg, self._raw_device_id, self.core_mask)
+            lit, _init_s = self._load_segment(seg)
             setattr(self, attr, lit)
+            self._codec_shapes.pop(seg, None)
+            self._codec_sid.pop(seg, None)
         return lit
 
     def _release_codec(self, seg: str) -> None:
@@ -994,6 +1105,8 @@ class _HiggsEngine(object):
         if lit is None:
             return
         setattr(self, attr, None)
+        self._codec_shapes.pop(seg, None)
+        self._codec_sid.pop(seg, None)
         try:
             lit.release()
         except Exception:  # noqa: BLE001
@@ -1004,11 +1117,7 @@ class _HiggsEngine(object):
         lit = self._ensure_codec("codec_encoder")
         try:
             S = int(wav.shape[1])
-            sid = self._pick_codec_shape(lit, S)
-            if sid is None:
-                raise RuntimeError(
-                    f"codec_encoder 没有 samples={S} 的形状组（支持 {list(_ENC_SAMPLES)}）")
-            lit.set_shape(sid)
+            self._set_codec_shape("codec_encoder", lit, S)
             out = self.hb.guarded_inference(
                 lit, [np.ascontiguousarray(wav, dtype=np.float32)])
             if out is None:
@@ -1032,10 +1141,7 @@ class _HiggsEngine(object):
             # 边缘复制而不是补零：decoder 是卷积结构，补零会让尾部真实帧
             # 吃到「突然归零」的上下文。
             lat_bct = np.pad(lat_bct, ((0, 0), (0, 0), (0, F - T)), mode="edge")
-        sid = self._pick_codec_shape(lit, F)
-        if sid is None:
-            raise RuntimeError(f"codec_decoder 没有 frames={F} 的形状组")
-        lit.set_shape(sid)
+        self._set_codec_shape("codec_decoder", lit, F)
         out = self.hb.guarded_inference(
             lit, [np.ascontiguousarray(lat_bct, dtype=np.float32)])
         if out is None:
@@ -1102,7 +1208,7 @@ class _HiggsEngine(object):
                 return self._decode_once(lat)
             return self._decode_chunked(lat, int(overlap_frames))
         finally:
-            if not self.resident_codec:
+            if not self.resident_decoder:
                 self._release_codec("codec_decoder")
 
 
@@ -1138,7 +1244,7 @@ class HiggsTTSBackend:
         device_id: Optional[Union[bytes, str]] = None,
         model_dir=None,
         core_mask: Optional[int] = None,
-        kvcache_tokens: int = 1024,
+        kvcache_tokens: Optional[int] = None,
         resident: bool = False,
     ):
         self.spec = spec
@@ -1154,39 +1260,79 @@ class HiggsTTSBackend:
             raise FileNotFoundError(
                 f"Higgs CPU 侧权重包不存在: {self.model_dir / 'manifest.json'}"
                 "（需要 text_embedding/modality_embedding/rvq/tokenizer 四个文件）")
+
+        opts = (getattr(spec, "options", None) or {}) if spec is not None else {}
+        if kvcache_tokens is None:
+            kvcache_tokens = int(opts.get("higgs_kvcache_tokens", 1024))
         if int(kvcache_tokens) > 4096:
             raise ValueError(
                 f"kvcache_tokens={kvcache_tokens} 超过模型支持的上下文上限（8 页 × 512 = 4096 token）")
-
-        opts = (getattr(spec, "options", None) or {}) if spec is not None else {}
         if core_mask is None:
             core_mask = int(getattr(spec, "core_mask", 0xFF) or 0xFF) if spec is not None else 0xFF
         self.core_mask = int(core_mask)
         self.kvcache_tokens = int(kvcache_tokens)
         self.resident = bool(opts.get("higgs_resident", resident))
         self.resident_codec = bool(opts.get("higgs_resident_codec", False))
+        self.eager_load = bool(opts.get("higgs_eager_load", self.resident))
 
         t0 = time.perf_counter()
         self._engine = _HiggsEngine(self.model_dir, device_id, npu, self.core_mask,
                                     self.kvcache_tokens, self.resident,
                                     self.resident_codec)
         self._device_id = self._engine._raw_device_id
+        if self.resident and self.eager_load:
+            try:
+                _ = self._engine.shared.modality_f32
+                _ = self._engine.special_ids
+                self._engine._ensure_ar()
+                self._engine._ensure_codec("codec_decoder")
+            except Exception:
+                self._engine.close()
+                raise
         LOG.info(
-            "HiggsTTSBackend 已就绪: model_dir=%s device=%s resident=%s "
-            "resident_codec=%s 启动 %.1f s",
+            "HiggsTTSBackend 已就绪: model_dir=%s device=%s kv=%d resident=%s "
+            "resident_decoder=%s 启动 %.1f s",
             self.model_dir,
             (self._device_id.decode(errors="replace")
              if isinstance(self._device_id, bytes) else str(self._device_id)),
-            self.resident, self.resident_codec, time.perf_counter() - t0)
+            self.kvcache_tokens, self.resident, self._engine.resident_decoder,
+            time.perf_counter() - t0)
 
     # ------------------------------------------------------------------ #
-    def _ref_code(self, ref_wav, ref_seconds: int):
-        """参考音频 -> delay 后的参考码（按音色缓存）。
+    def _ref_cache_dir(self) -> Optional[Path]:
+        env = os.environ.get("WDNAI_HIGGS_REF_CACHE_DIR")
+        if env is not None:
+            v = env.strip()
+            if not v or v.lower() in ("0", "off", "false", "none"):
+                return None
+            return Path(v)
+        voices_env = os.environ.get("WDNAI_TTS_USER_VOICES_DIR")
+        if voices_env:
+            return Path(voices_env) / ".higgs_ref_cache"
+        return Path.home() / ".cache" / "wdnai" / "higgs_ref_cache"
 
-        codec_encoder 与 ar_body 不能同时驻留（实测 device 侧 MODEL_SETUP fail），
-        而 ar_body 常驻是省掉每请求约 21 s 加载的关键。参考码只取决于参考音频
-        本身，所以按 (路径, 大小, mtime, ref_seconds) 缓存：命中就不再加载
-        编码器；未命中时先释放 ar_body 给编码器腾卡。
+    def _ref_disk_path(self, ref_wav, ref_seconds: int) -> Optional[Path]:
+        cdir = self._ref_cache_dir()
+        if cdir is None:
+            return None
+        try:
+            h = hashlib.sha256()
+            h.update(f"higgs_ref_v1:{int(ref_seconds)}:".encode())
+            with open(str(ref_wav), "rb") as f:
+                for blk in iter(lambda: f.read(1 << 18), b""):
+                    h.update(blk)
+            for fn in ("codec_encoder.rknn", "codec_encoder.weight", "rvq.npz"):
+                st = (self.model_dir / fn).stat()
+                h.update(f":{fn}:{st.st_size}:{int(st.st_mtime)}".encode())
+            return cdir / f"{h.hexdigest()[:24]}.npy"
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _ref_code(self, ref_wav, ref_seconds: int):
+        """参考音频 -> delay 后的参考码（内存 + 磁盘二级缓存）。
+
+        codec_encoder 与 ar_body 不能同时驻留，缓存命中后重启也无需重新编码
+        或卸载 ar_body；未命中时先释放 decoder 与 ar_body 给编码器腾卡。
         """
         eng = self._engine
         key = None
@@ -1200,13 +1346,42 @@ class HiggsTTSBackend:
             hit = self._ref_cache.get(key)
             if hit is not None:
                 return hit.copy()
-        if eng.resident and eng._ar is not None:
+
+        disk_path = self._ref_disk_path(ref_wav, ref_seconds)
+        if disk_path is not None and disk_path.is_file():
+            try:
+                arr = np.load(disk_path, allow_pickle=False)
+                if (isinstance(arr, np.ndarray) and arr.ndim == 2
+                        and arr.shape[1] == N_CB and arr.dtype == np.int64):
+                    if key is not None:
+                        if len(self._ref_cache) >= 32:
+                            self._ref_cache.clear()
+                        self._ref_cache[key] = arr.copy()
+                    return arr.copy()
+            except Exception:  # noqa: BLE001
+                pass
+
+        if eng._dec is not None:
+            eng._release_codec("codec_decoder")
+        if eng._ar is not None:
             eng._release_ar()
         code = eng.encode_ref(_load_ref_wav(ref_wav, ref_seconds))
         if key is not None:
             if len(self._ref_cache) >= 32:
                 self._ref_cache.clear()
             self._ref_cache[key] = code.copy()
+        if disk_path is not None:
+            try:
+                disk_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = disk_path.with_name(f"{disk_path.stem}.{os.getpid()}.tmp.npy")
+                np.save(tmp, code)
+                os.replace(tmp, disk_path)
+                try:
+                    os.chmod(disk_path, 0o644)
+                except OSError:
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
         return code
 
     def _build_prompt_emb(self, eng, text_ids, ref_text_ids, ref_delayed):
@@ -1353,10 +1528,12 @@ class HiggsTTSBackend:
 
         t0 = time.perf_counter()
         was_resident = eng.resident
+        was_resident_decoder = eng.resident_decoder
         if long_form and not was_resident:
             # 不常驻时每段都要重载 ar_body（约 13 s）：60 段 = 13 分钟纯加载，
             # 而合成本身约 8 分钟。合成结束后恢复原状并释放。
             eng.resident = True
+            eng.resident_decoder = True
             LOG.info("长文本分段：临时启用段常驻（避免每段重载 ~13 s）")
 
         audios: List[np.ndarray] = []
@@ -1387,6 +1564,7 @@ class HiggsTTSBackend:
                             f"帧生成空间（该段 {len(seg)} 字）。")
                     if not eng.resident:
                         eng.resident = True
+                        eng.resident_decoder = True
                         tmp_resident = True
                     queue.insert(0, tail)
                     queue.insert(0, head)
@@ -1444,6 +1622,7 @@ class HiggsTTSBackend:
         finally:
             if (long_form or tmp_resident) and not was_resident:
                 eng.resident = False
+                eng.resident_decoder = was_resident_decoder
                 eng.close()
 
         if not audios:
