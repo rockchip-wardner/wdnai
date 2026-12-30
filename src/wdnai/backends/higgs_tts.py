@@ -387,16 +387,39 @@ def reverse_delay(delayed_LN: np.ndarray) -> np.ndarray:
 # 长文本切分（按 token 预算装段）
 # --------------------------------------------------------------------------- #
 _SENT_END = "。！？!?；;…\n"
+_SENT_CLOSERS = "”’」』\"')）]】"
 _SOFT_TRIM = "，、,：:；;。！？!?… "
+_PAUSE_TAGS = ("<|prosody:long_pause|>", "<|prosody:pause|>")
+_TRAILING_PAUSE_RE = re.compile(r"(?:<\|prosody:(?:long_)?pause\|>)+$")
+
+
+def _pause_extra_frames(s: str) -> int:
+    return 32 * s.count("<|prosody:long_pause|>") + 14 * s.count("<|prosody:pause|>")
 
 
 def _split_sentences(text: str) -> List[str]:
-    """按句末标点切句（保留标点）。"""
+    """按句末标点切句（保留尾随引号与停顿标签）。"""
     out: List[str] = []
     buf = ""
-    for ch in text:
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         buf += ch
+        i += 1
         if ch in _SENT_END:
+            while i < n and text[i] in _SENT_CLOSERS:
+                buf += text[i]
+                i += 1
+            for tag in _PAUSE_TAGS:
+                while text.startswith(tag, i):
+                    buf += tag
+                    i += len(tag)
+            t = buf.strip()
+            if t:
+                out.append(t)
+            buf = ""
+        elif ch == ">" and any(buf.endswith(tag) for tag in _PAUSE_TAGS):
             t = buf.strip()
             if t:
                 out.append(t)
@@ -570,7 +593,7 @@ def _pack_segments(text: str, tok_count, budget: int,
     """
     def cost(s: str) -> int:
         n_tok = int(tok_count(s)) + int(sentence_prefix_tokens or 0)
-        return int(n_tok * (1.0 + frames_per_token)) + 1
+        return int(n_tok * (1.0 + frames_per_token)) + _pause_extra_frames(s) + 1
 
     pieces: List[str] = []
     for s in _split_sentences(text):
@@ -1328,60 +1351,115 @@ class HiggsTTSBackend:
         except Exception:  # noqa: BLE001
             return None
 
-    def _ref_code(self, ref_wav, ref_seconds: int):
-        """参考音频 -> delay 后的参考码（内存 + 磁盘二级缓存）。
-
-        codec_encoder 与 ar_body 不能同时驻留，缓存命中后重启也无需重新编码
-        或卸载 ar_body；未命中时先释放 decoder 与 ar_body 给编码器腾卡。
-        """
-        eng = self._engine
-        key = None
+    def _ref_mem_key(self, ref_wav, ref_seconds: int) -> Optional[tuple]:
         try:
             p = Path(str(ref_wav))
             st = p.stat()
-            key = (str(p), int(st.st_size), int(st.st_mtime), int(ref_seconds))
+            return (str(p), int(st.st_size), int(st.st_mtime), int(ref_seconds))
         except Exception:  # noqa: BLE001
-            key = None
+            return None
+
+    def _ref_cache_put(self, key: Optional[tuple], arr: np.ndarray) -> None:
+        if key is None:
+            return
+        if len(self._ref_cache) >= 32:
+            self._ref_cache.clear()
+        self._ref_cache[key] = arr.copy()
+
+    @staticmethod
+    def _ref_disk_load(dp: Optional[Path]) -> Optional[np.ndarray]:
+        if dp is None or not dp.is_file():
+            return None
+        try:
+            arr = np.load(dp, allow_pickle=False)
+            if (isinstance(arr, np.ndarray) and arr.ndim == 2
+                    and arr.shape[1] == N_CB and arr.dtype == np.int64):
+                return arr
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    @staticmethod
+    def _ref_disk_save(dp: Optional[Path], code: np.ndarray) -> None:
+        if dp is None:
+            return
+        try:
+            dp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dp.with_name(f"{dp.stem}.{os.getpid()}.tmp.npy")
+            np.save(tmp, code)
+            os.replace(tmp, dp)
+            try:
+                os.chmod(dp, 0o644)
+            except OSError:
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _preencode_refs(self, refs) -> int:
+        """批量预编码未命中的参考音色，避免逐音色反复卸载/重载 ar_body。"""
+        eng = self._engine
+        seen: set = set()
+        missing: List[Tuple[str, int, tuple, Optional[Path]]] = []
+        for item in refs or ():
+            try:
+                rw, rs = item[0], int(item[1] or 4)
+            except Exception:  # noqa: BLE001
+                continue
+            key = self._ref_mem_key(rw, rs) if rw else None
+            if key is None or key in seen or key in self._ref_cache:
+                continue
+            seen.add(key)
+            dp = self._ref_disk_path(rw, rs)
+            arr = self._ref_disk_load(dp)
+            if arr is not None:
+                self._ref_cache_put(key, arr)
+                continue
+            missing.append((str(rw), rs, key, dp))
+        if not missing:
+            return 0
+
+        t0 = time.perf_counter()
+        if eng._dec is not None:
+            eng._release_codec("codec_decoder")
+        if eng._ar is not None:
+            eng._release_ar()
+        was_rc = eng.resident_codec
+        eng.resident_codec = True
+        encoded = 0
+        try:
+            for rw, rs, key, dp in missing:
+                code = eng.encode_ref(_load_ref_wav(rw, rs))
+                encoded += 1
+                self._ref_cache_put(key, code)
+                self._ref_disk_save(dp, code)
+        finally:
+            eng.resident_codec = was_rc
+            if not was_rc:
+                eng._release_codec("codec_encoder")
+        LOG.info("Higgs 批量预编码参考音色: %d 个（耗时 %.1f s）",
+                 encoded, time.perf_counter() - t0)
+        return encoded
+
+    def _ref_code(self, ref_wav, ref_seconds: int):
+        """参考音频 -> delay 后的参考码（内存 + 磁盘二级缓存）。"""
+        eng = self._engine
+        key = self._ref_mem_key(ref_wav, ref_seconds)
         if key is not None:
             hit = self._ref_cache.get(key)
             if hit is not None:
                 return hit.copy()
-
         disk_path = self._ref_disk_path(ref_wav, ref_seconds)
-        if disk_path is not None and disk_path.is_file():
-            try:
-                arr = np.load(disk_path, allow_pickle=False)
-                if (isinstance(arr, np.ndarray) and arr.ndim == 2
-                        and arr.shape[1] == N_CB and arr.dtype == np.int64):
-                    if key is not None:
-                        if len(self._ref_cache) >= 32:
-                            self._ref_cache.clear()
-                        self._ref_cache[key] = arr.copy()
-                    return arr.copy()
-            except Exception:  # noqa: BLE001
-                pass
-
+        arr = self._ref_disk_load(disk_path)
+        if arr is not None:
+            self._ref_cache_put(key, arr)
+            return arr.copy()
         if eng._dec is not None:
             eng._release_codec("codec_decoder")
         if eng._ar is not None:
             eng._release_ar()
         code = eng.encode_ref(_load_ref_wav(ref_wav, ref_seconds))
-        if key is not None:
-            if len(self._ref_cache) >= 32:
-                self._ref_cache.clear()
-            self._ref_cache[key] = code.copy()
-        if disk_path is not None:
-            try:
-                disk_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = disk_path.with_name(f"{disk_path.stem}.{os.getpid()}.tmp.npy")
-                np.save(tmp, code)
-                os.replace(tmp, disk_path)
-                try:
-                    os.chmod(disk_path, 0o644)
-                except OSError:
-                    pass
-            except Exception:  # noqa: BLE001
-                pass
+        self._ref_cache_put(key, code)
+        self._ref_disk_save(disk_path, code)
         return code
 
     def _build_prompt_emb(self, eng, text_ids, ref_text_ids, ref_delayed):
@@ -1457,6 +1535,7 @@ class HiggsTTSBackend:
         on_audio_chunk = overrides.get("on_audio_chunk", None)
         on_step = overrides.get("on_step", None)
         gap_ms = float(overrides.get("gap_ms", _SILENCE_GAP_MS))
+        para_gap_ms = float(overrides.get("para_gap_ms", max(gap_ms, 550.0)))
         dec_ov = int(overrides.get("decode_overlap_frames", _DEC_DEFAULT_OVERLAP))
 
         # 情绪/风格指令 → 内联控制 token 前缀（官方写法：<|emotion:elation|>
@@ -1470,6 +1549,13 @@ class HiggsTTSBackend:
 
         ref_delayed = None
         ref_text_ids = None
+        preencode_refs = overrides.get("preencode_refs")
+        if preencode_refs:
+            batch = []
+            if ref_wav:
+                batch.append((ref_wav, ref_seconds))
+            batch.extend(preencode_refs)
+            self._preencode_refs(batch)
         if ref_wav:
             ref_delayed = self._ref_code(ref_wav, ref_seconds)
             if ref_text:
@@ -1504,7 +1590,7 @@ class HiggsTTSBackend:
             _extra_prefix = (prefix_tok * max(1, _n_sent)
                              if _prefix_is_tag else prefix_tok)
             _eff_tokens = _tok_count(text) + _extra_prefix
-            if _eff_tokens * (1.0 + _FRAMES_PER_TOKEN_WORST) > kv_budget:
+            if _eff_tokens * (1.0 + _FRAMES_PER_TOKEN_WORST) + _pause_extra_frames(text) > kv_budget:
                 seg_budget = max(_SEG_MIN_CHARS, (seg_budget * 2) // 3)
                 segments = _pack_segments(
                     text, _tok_count, seg_budget,
@@ -1526,6 +1612,9 @@ class HiggsTTSBackend:
             LOG.info("Higgs 单段合成：%d 字（token 预算 %d，参考音频占 %d）",
                      len(text), seg_budget, ref_tokens)
 
+        _pc = overrides.get("peak_ceiling", _PEAK_CEILING)
+        non_streaming = bool(overrides.get("non_streaming_mode", False))
+        stream_segments = bool(overrides.get("stream_segments", not non_streaming))
         t0 = time.perf_counter()
         was_resident = eng.resident
         was_resident_decoder = eng.resident_decoder
@@ -1537,6 +1626,7 @@ class HiggsTTSBackend:
             LOG.info("长文本分段：临时启用段常驻（避免每段重载 ~13 s）")
 
         audios: List[np.ndarray] = []
+        seg_gaps_ms: List[float] = []
         seg_info: List[Dict[str, Any]] = []
         tmp_resident = False
         try:
@@ -1545,6 +1635,16 @@ class HiggsTTSBackend:
             idx = 0
             while queue:
                 seg = queue.pop(0)
+                seg_after_ms = gap_ms
+                _tail_tag = ""
+                _pm = _TRAILING_PAUSE_RE.search(seg)
+                if _pm is not None:
+                    _tail_tag = _pm.group(0)
+                    if "long_pause" in _tail_tag:
+                        seg_after_ms = para_gap_ms
+                    seg = seg[:_pm.start()].strip()
+                if not seg:
+                    continue
                 seg_full = _apply_emotion_prefix(seg, prefix) if prefix else seg
                 text_ids = tok.encode(seg_full, add_special_tokens=False).ids
                 if not text_ids:
@@ -1552,8 +1652,11 @@ class HiggsTTSBackend:
                 emb, prompt_len = self._build_prompt_emb(
                     eng, text_ids, ref_text_ids, ref_delayed)
                 budget = self.kvcache_tokens - prompt_len
-                cap = budget if raw_max_frames is None else min(
-                    int(raw_max_frames), budget)
+                if raw_max_frames is None:
+                    # 动态帧上限，避免失控不吐 EOC 跑满 KV
+                    cap = min(budget, max(160, int(len(text_ids) * 18.0)))
+                else:
+                    cap = min(int(raw_max_frames), budget)
                 if cap < _MIN_FRAMES:
                     head, tail = _cut_half(seg)
                     retries += 1
@@ -1566,13 +1669,13 @@ class HiggsTTSBackend:
                         eng.resident = True
                         eng.resident_decoder = True
                         tmp_resident = True
-                    queue.insert(0, tail)
+                    queue.insert(0, tail + _tail_tag)
                     queue.insert(0, head)
                     continue
 
+                seg_seed = (seed + idx if long_form else seed) + retries * 97
                 rows, sinfo = eng.generate(
-                    emb, cap, temperature, top_k, top_p,
-                    seed + idx if long_form else seed, on_step)
+                    emb, cap, temperature, top_k, top_p, seg_seed, on_step)
                 if not sinfo["stopped"] and len(seg) > _SEG_MIN_CHARS:
                     # 打满预算 ⇒ 这段被截断在句子中间，对半重切重来。
                     head, tail = _cut_half(seg)
@@ -1585,7 +1688,7 @@ class HiggsTTSBackend:
                         if not eng.resident:
                             eng.resident = True
                             tmp_resident = True
-                        queue.insert(0, tail)
+                        queue.insert(0, tail + _tail_tag)
                         queue.insert(0, head)
                         continue
 
@@ -1595,6 +1698,7 @@ class HiggsTTSBackend:
                 if apply_trim:
                     wav_seg = _trim_edges(wav_seg, trim_keep_ms)
                 audios.append(wav_seg)
+                seg_gaps_ms.append(seg_after_ms)
                 seg_info.append({
                     "index": idx,
                     "chars": sum(1 for c in seg if not c.isspace()),
@@ -1614,10 +1718,19 @@ class HiggsTTSBackend:
                              ("(裁剪 -%.2fs)" % (raw_s - seg_info[-1]["audio_s"])
                               if apply_trim and raw_s - seg_info[-1]["audio_s"] > 0.005 else ""),
                              "" if seg_info[-1]["stopped"] else "(打满预算)")
-                    try:
-                        on_audio_chunk(wav_seg, HIGGS_SAMPLE_RATE)
-                    except Exception:  # noqa: BLE001
-                        pass
+                    if on_audio_chunk is not None and stream_segments:
+                        try:
+                            chunk_out = wav_seg
+                            if max_pause_ms > 0:
+                                chunk_out, _ = _cap_pauses(chunk_out, max_pause_ms)
+                            chunk_out, _ = _normalize_peak(chunk_out, float(_pc))
+                            if idx > 0 and gap_ms > 0:
+                                _g = np.zeros(int(gap_ms * HIGGS_SAMPLE_RATE / 1000.0),
+                                              dtype=np.float32)
+                                chunk_out = np.concatenate([_g, chunk_out])
+                            on_audio_chunk(chunk_out, HIGGS_SAMPLE_RATE)
+                        except Exception:  # noqa: BLE001
+                            pass
                 idx += 1
         finally:
             if (long_form or tmp_resident) and not was_resident:
@@ -1631,27 +1744,28 @@ class HiggsTTSBackend:
         # 拼回去，否则会静默丢掉后半段正文（2026-12-16 实测）。
         _multi_out = long_form or len(audios) > 1
         if _multi_out:
-            gap = np.zeros(int(gap_ms * HIGGS_SAMPLE_RATE / 1000.0),
-                           dtype=np.float32)
             parts: List[np.ndarray] = []
             for k, a in enumerate(audios):
                 if k:
-                    parts.append(gap)
+                    g_ms = seg_gaps_ms[k - 1] if k - 1 < len(seg_gaps_ms) else gap_ms
+                    if g_ms > 0:
+                        parts.append(np.zeros(int(g_ms * HIGGS_SAMPLE_RATE / 1000.0),
+                                              dtype=np.float32))
                 parts.append(a)
             wav = np.concatenate(parts)
-            if max_pause_ms > 0:
-                _pre_cap_s = wav.size / float(HIGGS_SAMPLE_RATE)
-                wav, n_cuts = _cap_pauses(wav, max_pause_ms)
-                if n_cuts:
-                    LOG.info("静音封顶：%d 处 <= %.0f ms，%.2f s -> %.2f s（去掉 %.2f s）",
-                             n_cuts, max_pause_ms, _pre_cap_s,
-                             wav.size / float(HIGGS_SAMPLE_RATE),
-                             _pre_cap_s - wav.size / float(HIGGS_SAMPLE_RATE))
         else:
             wav = audios[0]
 
+        if max_pause_ms > 0:
+            _pre_cap_s = wav.size / float(HIGGS_SAMPLE_RATE)
+            wav, n_cuts = _cap_pauses(wav, max_pause_ms)
+            if n_cuts:
+                LOG.info("静音封顶：%d 处 <= %.0f ms，%.2f s -> %.2f s（去掉 %.2f s）",
+                         n_cuts, max_pause_ms, _pre_cap_s,
+                         wav.size / float(HIGGS_SAMPLE_RATE),
+                         _pre_cap_s - wav.size / float(HIGGS_SAMPLE_RATE))
+
         wav = np.ascontiguousarray(wav, dtype=np.float32)
-        _pc = overrides.get("peak_ceiling", _PEAK_CEILING)
         wav, _peak_gain = _normalize_peak(wav, float(_pc))
         if _peak_gain != 1.0:
             LOG.info("峰值归一化：增益 %.4f（%.2f dB），峰值 -> %.4f",
@@ -1679,9 +1793,12 @@ class HiggsTTSBackend:
             duration, elapsed, elapsed / max(duration, 1e-6),
             "长文本分段" if _multi_out else "单段", len(seg_info))
 
-        if on_audio_chunk is not None and not long_form:
+        if on_audio_chunk is not None and (not long_form or not stream_segments):
             try:
-                on_audio_chunk(wav, HIGGS_SAMPLE_RATE)
+                # 按 <=10 s 切片推送，兼容 UDS/DDS 单包上限
+                _step = HIGGS_SAMPLE_RATE * 10
+                for _k in range(0, wav.size, _step):
+                    on_audio_chunk(wav[_k:_k + _step], HIGGS_SAMPLE_RATE)
             except Exception:  # noqa: BLE001
                 pass
         if not no_play:
